@@ -1521,7 +1521,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_FINISHED:
         Busy = false; Cancel = false;
         if (lp) { auto *s = (std::wstring *) lp; SetWindowTextW(hStatus, s->c_str()); delete s; }
-        buildTree();
+        SendMessageW(hProg, PBM_SETPOS, 1000, 0);
+        {   auto t = std::chrono::steady_clock::now(); SetCursor(LoadCursor(nullptr, IDC_WAIT));
+            buildTree();
+            long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t).count();
+            addLog(L"Ready. List updated (" + std::to_wstring(ms) + L" ms) - you can choose more or close the installer.");
+            SetCursor(LoadCursor(nullptr, IDC_ARROW)); }
         SetWindowTextW(hClose, L"Close"); EnableWindow(hTree, TRUE);
         for (HWND b : hSetupBtn) EnableWindow(b, TRUE);
         EnableWindow(hUninstall, TRUE);
