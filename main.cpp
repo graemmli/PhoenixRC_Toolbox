@@ -437,7 +437,9 @@ static int removeUninstallEntries(HKEY root, bool runMsi, const std::vector<std:
 static bool safeToDelete(const std::wstring &d) {   // a Phoenix program folder, never a drive or system folder
     if (d.size() < 8 || std::count(d.begin(), d.end(), L'\\') < 2) return false;
     for (int c : { CSIDL_PROGRAM_FILESX86, CSIDL_PROGRAM_FILES, CSIDL_WINDOWS, CSIDL_PROFILE }) if (!_wcsicmp(knownFolder(c).c_str(), d.c_str())) return false;
-    return exists(d + L"\\PhoenixRC.exe") || exists(d + L"\\Simulator.exe") || exists(d + L"\\PhoenixBuilder.exe");
+    if (exists(d + L"\\PhoenixRC.exe") || exists(d + L"\\Simulator.exe") || exists(d + L"\\PhoenixBuilder.exe")) return true;
+    // "<Phoenix folder>_backup" from the Phoenix setup: Phoenix files inside
+    return d.size() > 7 && !_wcsicmp(d.c_str() + d.size() - 7, L"_backup") && (exists(d + L"\\resources") || exists(d + L"\\PhoenixRC.ver"));
 }
 // ---- PhoenixEmu (dongle emulator, files from flugsimulatoren.ch/Files/PhoenixEmu.zip), see its readme:
 // on:  copy launcher.exe + phnxdll.dll, PhoenixRC.exe -> updates.exe, Simulator.exe -> PhoenixRC.exe, launcher "Windows 8 + run as administrator"
@@ -486,6 +488,8 @@ static int emuElevated(const wchar_t *logPath, bool on, const std::wstring &dir,
 // elevated part of "Uninstall Phoenix": program folders, separate PhoenixBuilder, common shortcuts, registry
 static int uninstallElevated(const wchar_t *logPath, std::vector<std::wstring> dirs) {
     FILE *log = _wfopen(logPath, L"w, ccs=UTF-8"); int errors = 0;
+    std::vector<std::wstring> linkOnly;   // "+folder": only shortcuts into it are removed here (the user's own folders, deleted by the normal instance)
+    for (size_t i = 0; i < dirs.size();) if (!dirs[i].empty() && dirs[i][0] == L'+') { linkOnly.push_back(dirs[i].substr(1)); dirs.erase(dirs.begin() + i); } else i++;
     auto L = [&](const std::wstring &s) { if (log) { fwprintf(log, L"%ls\n", s.c_str()); fflush(log); } };
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     std::vector<std::wstring> builders;
@@ -498,13 +502,18 @@ static int uninstallElevated(const wchar_t *logPath, std::vector<std::wstring> d
         if (!RegDeleteTreeW(sw, L"PhoenixRC")) { RegDeleteKeyExW(sw, L"PhoenixRC", KEY_WOW64_32KEY, 0); L(L"  registry: HKLM\\SOFTWARE\\PhoenixRC"); }
         RegCloseKey(sw);
     }
+    {   // the Phoenix setup renames an existing folder to "<folder>_backup" when installing over it
+        size_t n = dirs.size();
+        for (size_t i = 0; i < n; i++) if (exists(dirs[i] + L"_backup")) dirs.push_back(dirs[i] + L"_backup");
+    }
     for (auto &d : dirs) {
         if (!exists(d)) { L(L"Already gone: " + d); continue; }
         if (!safeToDelete(d)) { L(L"NOT removed (not a Phoenix folder): " + d); errors++; continue; }
         delTree(d);
         if (exists(d)) { L(L"Could not remove everything in " + d + L" (a file in use?)"); errors++; } else L(L"Removed " + d);
     }
-    for (int c : { CSIDL_COMMON_PROGRAMS, CSIDL_COMMON_DESKTOPDIRECTORY }) removeShortcuts(knownFolder(c), dirs, 2, L);
+    { std::vector<std::wstring> all = dirs; all.insert(all.end(), linkOnly.begin(), linkOnly.end());
+      for (int c : { CSIDL_COMMON_PROGRAMS, CSIDL_COMMON_DESKTOPDIRECTORY }) removeShortcuts(knownFolder(c), all, 2, L); }
     CoUninitialize();
     if (log) fclose(log);
     return errors;
@@ -1530,6 +1539,7 @@ static void uninstallPhoenix(bool archive) {
         DeleteFileW(logf.c_str());
         wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
         std::wstring args = L"/uninstall \"" + logf + L"\""; for (auto &d : dirs) args += L" \"" + d + L"\"";
+        args += L" \"+" + knownFolder(CSIDL_APPDATA) + L"\\PhoenixRC\"";   // its Uninstall.exe has a start menu entry
         SHELLEXECUTEINFOW se = { sizeof se }; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"runas"; se.lpFile = exe; se.lpParameters = args.c_str(); se.nShow = SW_HIDE;
         if (!ShellExecuteExW(&se) || !se.hProcess) { postLog(L"Uninstall cancelled: administrator rights refused. Nothing removed."); ok = false; }
         else {
@@ -1541,8 +1551,10 @@ static void uninstallPhoenix(bool archive) {
             auto L = [](const std::wstring &s) { postLog(s); };
             std::vector<std::wstring> userDirs = { S.phx, knownFolder(CSIDL_APPDATA) + L"\\PhoenixRC" };
             for (auto &d : dirs) { size_t c = d.find(L":\\"); if (c != std::wstring::npos) userDirs.push_back(knownFolder(CSIDL_LOCAL_APPDATA) + L"\\VirtualStore" + d.substr(c + 1)); }
+            { size_t n = userDirs.size(); for (size_t i = 0; i < n; i++) userDirs.push_back(userDirs[i] + L"_backup"); }   // setup backups
             for (auto &d : userDirs) if (exists(d)) { delTree(d); postLog(exists(d) ? L"Could not remove everything in " + d : L"Removed " + d); }
-            for (int c : { CSIDL_PROGRAMS, CSIDL_DESKTOPDIRECTORY }) removeShortcuts(knownFolder(c), dirs, 2, L);
+            { std::vector<std::wstring> all = dirs; all.push_back(knownFolder(CSIDL_APPDATA) + L"\\PhoenixRC");
+              for (int c : { CSIDL_PROGRAMS, CSIDL_DESKTOPDIRECTORY }) removeShortcuts(knownFolder(c), all, 2, L); }
             removeUninstallEntries(HKEY_CURRENT_USER, false, dirs, L);
             CoUninitialize();
             DeleteFileW(S.skipDat.c_str()); S.installed.clear(); S.skipped.clear();
