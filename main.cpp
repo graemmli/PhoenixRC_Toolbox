@@ -193,6 +193,10 @@ static bool soundsPkg(Pkg &pkg, std::wstring &err) {
 // Phoenix program folders (same search as the BugfixPatcher)
 // ScanOld: look for Phoenix 3/4 instead (PhoenixRC.exe is the simulator itself: no Simulator.exe, no PhoenixRC.ver)
 static bool ScanOld = false;
+// Emu active (PhoenixEmu: dongle emulator): the simulator runs as PhoenixRC.exe, the original launcher is updates.exe
+static bool emuActive(const std::wstring &d) {
+    return exists(d + L"\\updates.exe") && exists(d + L"\\phnxdll.dll") && exists(d + L"\\PhoenixRC.exe") && !exists(d + L"\\Simulator.exe");
+}
 static bool isPhoenixDir(const std::wstring &d) {
     if (ScanOld) {   // a 5.x uninstall leaves the old 3/4 files behind but removes resources\soundEffects (5.x overwrote it) -> not a usable Phoenix
         if (!exists(d + L"\\PhoenixRC.exe") || exists(d + L"\\Simulator.exe") || exists(d + L"\\PhoenixRC.ver")) return false;
@@ -200,7 +204,7 @@ static bool isPhoenixDir(const std::wstring &d) {
         if (h != INVALID_HANDLE_VALUE) { do if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) any = true; while (!any && FindNextFileW(h, &fd)); FindClose(h); }
         return any;
     }
-    return exists(d + L"\\Simulator.exe") && exists(d + L"\\PhoenixRC.exe");
+    return (exists(d + L"\\Simulator.exe") && exists(d + L"\\PhoenixRC.exe")) || (exists(d + L"\\PhoenixRC.ver") && emuActive(d));
 }
 static std::string readVer(const std::wstring &dir) {   // "6.0.i" from PhoenixRC.ver (Phoenix 5/6)
     HANDLE f = CreateFileW((dir + L"\\PhoenixRC.ver").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -281,6 +285,7 @@ static bool launcherRes(const unsigned char *&b, DWORD &n) {
 enum { LA_CURRENT, LA_OLD, LA_OTHER };
 // LA_OTHER = no v5/v6 launcher (Phoenix 4: PhoenixRC.exe is the simulator itself) -> never touched
 static int launcherState(const std::wstring &dir) {
+    if (emuActive(dir)) return LA_OTHER;   // PhoenixRC.exe is the simulator then: never replace it
     std::wstring exe = dir + L"\\PhoenixRC.exe";
     const unsigned char *b; DWORD n; if (!launcherRes(b, n)) return LA_OTHER;
     HANDLE f = CreateFileW(exe.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -433,6 +438,50 @@ static bool safeToDelete(const std::wstring &d) {   // a Phoenix program folder,
     if (d.size() < 8 || std::count(d.begin(), d.end(), L'\\') < 2) return false;
     for (int c : { CSIDL_PROGRAM_FILESX86, CSIDL_PROGRAM_FILES, CSIDL_WINDOWS, CSIDL_PROFILE }) if (!_wcsicmp(knownFolder(c).c_str(), d.c_str())) return false;
     return exists(d + L"\\PhoenixRC.exe") || exists(d + L"\\Simulator.exe") || exists(d + L"\\PhoenixBuilder.exe");
+}
+// ---- PhoenixEmu (dongle emulator, files from flugsimulatoren.ch/Files/PhoenixEmu.zip), see its readme:
+// on:  copy launcher.exe + phnxdll.dll, PhoenixRC.exe -> updates.exe, Simulator.exe -> PhoenixRC.exe, launcher "Windows 8 + run as administrator"
+// off: the other way round; launcher.exe, phnxdll.dll and its joystick.txt are removed
+static const wchar_t *EMU_LAYERS = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\AppCompatFlags\\Layers";
+static void emuCompat(HKEY root, const std::wstring &launcher, bool on) {
+    HKEY k; if (RegCreateKeyExW(root, EMU_LAYERS, 0, nullptr, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &k, nullptr)) return;
+    if (on) { const wchar_t *v = L"~ RUNASADMIN WIN8RTM"; RegSetValueExW(k, launcher.c_str(), 0, REG_SZ, (const BYTE *) v, (DWORD) (wcslen(v) + 1) * 2); }
+    else RegDeleteValueW(k, launcher.c_str());
+    RegCloseKey(k);
+}
+static int emuElevated(const wchar_t *logPath, bool on, const std::wstring &dir, const std::wstring &src) {
+    FILE *log = _wfopen(logPath, L"w, ccs=UTF-8"); int errors = 0;
+    auto L = [&](const std::wstring &s) { if (log) { fwprintf(log, L"%ls\n", s.c_str()); fflush(log); } };
+    std::wstring sim = dir + L"\\Simulator.exe", px = dir + L"\\PhoenixRC.exe", upd = dir + L"\\updates.exe", lau = dir + L"\\launcher.exe", dll = dir + L"\\phnxdll.dll";
+    if (on) {
+        if (!emuActive(dir)) {
+            if (!exists(sim) || !exists(px)) { L(L"Emu: " + dir + L": Simulator.exe / PhoenixRC.exe missing - nothing changed"); errors++; }
+            else {
+                if (exists(upd)) MoveFileExW(upd.c_str(), (upd + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+                if (!MoveFileW(px.c_str(), upd.c_str())) { L(L"Emu: cannot rename PhoenixRC.exe (Phoenix running?)"); errors++; }
+                else if (!MoveFileW(sim.c_str(), px.c_str())) { MoveFileW(upd.c_str(), px.c_str()); L(L"Emu: cannot rename Simulator.exe (Phoenix running?)"); errors++; }
+                else L(L"Emu: PhoenixRC.exe -> updates.exe, Simulator.exe -> PhoenixRC.exe");
+            }
+        }
+        if (!errors) {
+            if (!CopyFileW((src + L"\\launcher.exe").c_str(), lau.c_str(), FALSE) || !CopyFileW((src + L"\\phnxdll.dll").c_str(), dll.c_str(), FALSE)) {
+                L(L"Emu: cannot copy launcher.exe / phnxdll.dll - undoing"); errors++;
+                MoveFileW(px.c_str(), sim.c_str()); MoveFileW(upd.c_str(), px.c_str()); DeleteFileW(lau.c_str()); DeleteFileW(dll.c_str());
+            } else { emuCompat(HKEY_LOCAL_MACHINE, lau, true); L(L"Emu ENABLED in " + dir + L" (launcher.exe: Windows 8 + run as administrator)"); }
+        }
+    } else {
+        if (emuActive(dir)) {
+            if (!MoveFileW(px.c_str(), sim.c_str())) { L(L"Emu: cannot rename PhoenixRC.exe back (Phoenix running?)"); errors++; }
+            else if (!MoveFileW(upd.c_str(), px.c_str())) { MoveFileW(sim.c_str(), px.c_str()); L(L"Emu: cannot rename updates.exe back"); errors++; }
+        }
+        if (!errors) {
+            emuCompat(HKEY_LOCAL_MACHINE, lau, false);
+            for (auto &f : { lau, dll, dir + L"\\joystick.txt" }) DeleteFileW(f.c_str());
+            L(L"Emu DISABLED in " + dir + L" (original Simulator.exe and PhoenixRC.exe back)");
+        }
+    }
+    if (log) fclose(log);
+    return errors;
 }
 // elevated part of "Uninstall Phoenix": program folders, separate PhoenixBuilder, common shortcuts, registry
 static int uninstallElevated(const wchar_t *logPath, std::vector<std::wstring> dirs) {
@@ -707,7 +756,7 @@ struct Net {
 
 // ================================================================ GUI state
 enum { WM_LOG = WM_APP + 1, WM_CATALOG, WM_PROGRESS, WM_FINISHED, WM_CHECKCHANGED, WM_RESCANNED, WM_ASK60, WM_BUSYBAR };
-static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hSetupBtn[2], hUninstall, hBugfix, hNoPhoenix;
+static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hSetupBtn[2], hUninstall, hBugfix, hEmu, hNoPhoenix;
 static const wchar_t *THANKS_URL = L"https://www.rcgroups.com/simulators-172/";
 static const wchar_t *PHOENIX_URL = L"https://www.flugsimulatoren.ch";
 // complete Phoenix installers (original 5.5.k ISO with the updates applied), offered when no Phoenix is installed
@@ -724,7 +773,7 @@ static std::atomic<bool> Busy{ false }, Cancel{ false };
 static std::string Host = DEFAULT_HOST; static unsigned short Port = DEFAULT_PORT;
 static Pkg Sounds; static bool SoundsOk = false; static std::vector<std::wstring> Installs; static int SoundsMissing = 0;
 static HTREEITEM hSoundsItem = nullptr, hLauncherItem = nullptr;
-static std::wstring PatchDir;   // %LOCALAPPDATA%\Phoenix RC aio Installer\BugfixPatcher
+static std::wstring PatchDir, EmuDir;   // %LOCALAPPDATA%\Phoenix RC aio Installer\BugfixPatcher
 static int LauncherOld = 0, LauncherCurrent = 0;
 static std::vector<std::wstring> OldInstalls; static HTREEITEM hAnyItem = nullptr;
 static std::wstring AnyDir;                           // %LOCALAPPDATA%\Phoenix RC aio Installer\ANY_to_5.0.r
@@ -1385,6 +1434,72 @@ static void openPatcher(bool start) {
     if (!CliLog) PostMessageW(hWnd, WM_FINISHED, 0, (LPARAM) new std::wstring(L"Bugfix Patcher closed."));
 }
 
+// ================================================================ worker: PhoenixEmu on/off
+static const wchar_t *EMU_HOST = L"www.flugsimulatoren.ch", *EMU_PATH = L"/Files/PhoenixEmu.zip", *EMU_LINK = L"Phoenix RC (Emu).lnk";
+static void emuShortcuts(const std::wstring &dir, bool make) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    std::wstring lau = dir + L"\\launcher.exe";
+    for (int c : { CSIDL_DESKTOPDIRECTORY, CSIDL_COMMON_DESKTOPDIRECTORY }) {   // remove old ones pointing to this launcher
+        std::wstring d = knownFolder(c); WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((d + L"\\*.lnk").c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        do {
+            std::wstring p = d + L"\\" + fd.cFileName; IShellLinkW *sl = nullptr; IPersistFile *pf = nullptr; wchar_t t[MAX_PATH] = L"";
+            if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void **) &sl))) {
+                if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void **) &pf))) { if (SUCCEEDED(pf->Load(p.c_str(), STGM_READ))) sl->GetPath(t, MAX_PATH, nullptr, SLGP_RAWPATH); pf->Release(); }
+                sl->Release();
+            }
+            if (!_wcsicmp(t, lau.c_str()) && DeleteFileW(p.c_str())) postLog(L"Shortcut removed: " + p);
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    if (make) {
+        IShellLinkW *sl = nullptr; IPersistFile *pf = nullptr;
+        std::wstring p = knownFolder(CSIDL_DESKTOPDIRECTORY) + L"\\" + EMU_LINK;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void **) &sl))) {
+            sl->SetPath(lau.c_str()); sl->SetWorkingDirectory(dir.c_str()); sl->SetIconLocation((dir + L"\\PhoenixRC.exe").c_str(), 0);
+            sl->SetDescription(L"Phoenix RC with the Emu (any joystick / transmitter instead of the Phoenix interface)");
+            if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void **) &pf))) { if (SUCCEEDED(pf->Save(p.c_str(), TRUE))) postLog(L"Desktop shortcut created: " + p); pf->Release(); }
+            sl->Release();
+        }
+    }
+    CoUninitialize();
+}
+static void emuWorker(std::wstring dir, bool on, bool shortcut, bool test) {
+    std::wstring err, src; bool ok = true;
+    if (on) {
+        delTree(EmuDir); makeDirs(EmuDir);
+        std::wstring zip = EmuDir + L"\\PhoenixEmu.zip";
+        postLog(L"Emu: downloading https://" + std::wstring(EMU_HOST) + EMU_PATH + L" ...");
+        if (!httpGet(EMU_HOST, EMU_PATH, zip, L"Downloading the Emu", err) || !unzipAll(zip, EmuDir, err)) { postLog(L"Emu NOT enabled: " + err); ok = false; }
+        else {
+            std::wstring l = findFile(EmuDir, L"launcher", L".exe", 2);
+            src = l.empty() ? l : l.substr(0, l.find_last_of(L'\\'));
+            if (src.empty() || !exists(src + L"\\phnxdll.dll")) { postLog(L"Emu NOT enabled: launcher.exe / phnxdll.dll missing in the download"); ok = false; }
+            else if (test) { postLog(L"Test mode: Emu files ready in " + src); delTree(EmuDir); return; }
+        }
+    }
+    if (ok) {
+        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring logf = std::wstring(tmp) + L"PhoenixAioInstaller_emu.log";
+        DeleteFileW(logf.c_str());
+        wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring args = L"/emu \"" + logf + L"\" " + (on ? L"on" : L"off") + L" \"" + dir + L"\"" + (on ? L" \"" + src + L"\"" : L"");
+        SHELLEXECUTEINFOW se = { sizeof se }; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"runas"; se.lpFile = exe; se.lpParameters = args.c_str(); se.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&se) || !se.hProcess) { postLog(L"Emu: administrator rights refused - nothing changed."); ok = false; }
+        else {
+            WaitForSingleObject(se.hProcess, INFINITE); DWORD rc = 1; GetExitCodeProcess(se.hProcess, &rc); CloseHandle(se.hProcess); ok = rc == 0;
+            FILE *f = _wfopen(logf.c_str(), L"r, ccs=UTF-8");
+            if (f) { wchar_t line[1024]; while (fgetws(line, 1024, f)) { size_t n = wcslen(line); while (n && (line[n - 1] == L'\n' || line[n - 1] == L'\r')) line[--n] = 0; postLog(line); } fclose(f); }
+            DeleteFileW(logf.c_str());
+        }
+        if (ok) { emuCompat(HKEY_CURRENT_USER, dir + L"\\launcher.exe", on); emuShortcuts(dir, on && shortcut); }
+    }
+    delTree(EmuDir);
+    if (ok && on) postLog(L"Start Phoenix with " + std::wstring(shortcut ? L"the desktop shortcut \"Phoenix RC (Emu)\"" : L"launcher.exe in the Phoenix folder") +
+                          L": choose your joystick / transmitter, then \"Run Phoenix\".");
+    rescan();
+    if (!CliLog) PostMessageW(hWnd, WM_FINISHED, 0, (LPARAM) new std::wstring(ok ? (on ? L"Emu enabled." : L"Emu disabled.") : L"Emu not changed - see the log."));
+}
+
 // ================================================================ worker: uninstall Phoenix
 static void uninstallPhoenix(bool archive) {
     bool ok = true; std::wstring err;
@@ -1466,7 +1581,8 @@ static void buildTree() {
     bool none = Installs.empty() && OldInstalls.empty();
     for (HWND b : hSetupBtn) ShowWindow(b, none ? SW_SHOW : SW_HIDE);
     ShowWindow(hUninstall, none ? SW_HIDE : SW_SHOW);
-    ShowWindow(hBugfix, !none && patcherFits() ? SW_SHOW : SW_HIDE);   // the BugfixPatcher is made for 5.5.l and 6.0.i
+    ShowWindow(hBugfix, !none && patcherFits() ? SW_SHOW : SW_HIDE);
+    ShowWindow(hEmu, Installs.empty() ? SW_HIDE : SW_SHOW);   // the BugfixPatcher is made for 5.5.l and 6.0.i
     ShowWindow(hNoPhoenix, none ? SW_SHOW : SW_HIDE);   // text with a clickable link instead of the tree
     ShowWindow(hTree, none ? SW_HIDE : SW_SHOW);
     if (none) {
@@ -1514,6 +1630,7 @@ static void layout() {
     MoveWindow(hSetupBtn[1], gx + gw + m, H - m - bh, gw, bh, TRUE);
     MoveWindow(hUninstall, gx + gw + m, H - m - bh, gw, bh, TRUE);
     MoveWindow(hBugfix, gx, H - m - bh, gw, bh, TRUE);
+    MoveWindow(hEmu, gx - gw - m, H - m - bh, gw, bh, TRUE);
     MoveWindow(hClose, W - m - bw, H - m - bh, bw, bh, TRUE);
 }
 
@@ -1556,6 +1673,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         hSetupBtn[1] = CreateWindowExW(0, L"BUTTON", L"Install Phoenix 6.0.i", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 7, nullptr, nullptr);
         hUninstall = CreateWindowExW(0, L"BUTTON", L"Uninstall Phoenix...", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 8, nullptr, nullptr);
         hBugfix = CreateWindowExW(0, L"BUTTON", L"Bugfix Patcher...", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 9, nullptr, nullptr);
+        hEmu = CreateWindowExW(0, L"BUTTON", L"Enable/Disable Emu...", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 10, nullptr, nullptr);
         hNoPhoenix = CreateWindowExW(0, WC_LINK,
             L"No Phoenix RC installation was found on this PC.\n\n"
             L"Install Phoenix RC first: press \"Install Phoenix 5.5.l\" or \"Install Phoenix 6.0.i\" below. The installer (about 1.5 GB) "
@@ -1563,7 +1681,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             L"5.5.l or 6.0.i? Both work online, but 5.5.l and 6.0.i cannot fly together in one session. 5.5.l can be updated to 6.0.i later.\n\n"
             L"After the Phoenix installation this window offers the models, schemes, sites and engine sounds.",
             WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 5, nullptr, nullptr);
-        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hSetupBtn[0], hSetupBtn[1], hUninstall, hBugfix, hNoPhoenix }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
+        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hSetupBtn[0], hSetupBtn[1], hUninstall, hBugfix, hEmu, hNoPhoenix }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
         layout();
         addLog(L"Phoenix RC aio Installer " PROGRAM_VERSION_W);
         addLog(L"Installs into " + S.phx);
@@ -1654,7 +1772,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         SetWindowTextW(hClose, L"Close"); EnableWindow(hTree, TRUE);
         for (HWND b : hSetupBtn) EnableWindow(b, TRUE);
-        EnableWindow(hUninstall, TRUE); EnableWindow(hBugfix, TRUE);
+        EnableWindow(hUninstall, TRUE); EnableWindow(hBugfix, TRUE); EnableWindow(hEmu, TRUE);
         updateInfo();
         return 0;
     case WM_CHECKCHANGED: {
@@ -1680,6 +1798,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             auto sel = selection(); bool snd = isChecked(hSoundsItem) && SoundsMissing > 0, lau = isChecked(hLauncherItem) && LauncherOld > 0, any = isChecked(hAnyItem);
             static bool steps[2]; steps[0] = isChecked(hStepItem[0]); steps[1] = isChecked(hStepItem[1]);
             if (sel.empty() && !snd && !lau && !any && !steps[0] && !steps[1]) return 0;
+            if (steps[0] || steps[1]) for (auto &d : Installs) if (emuActive(d)) {
+                MessageBoxW(h, (L"The Emu is enabled in " + d + L".\n\nPhoenix updates replace Simulator.exe and PhoenixRC.exe. "
+                                L"Please disable the Emu first (\"Enable/Disable Emu...\"), then enable it again after the update.").c_str(),
+                            L"Phoenix RC aio Installer", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
             if (!sel.empty() && Installs.empty() && OldInstalls.empty()) {
                 MessageBoxW(h, L"No Phoenix RC installation was found on this PC.\n\nModels, schemes and sites need Phoenix 5.5.l or newer. "
                                L"Please install Phoenix first, then start this installer again.", L"Phoenix RC aio Installer", MB_OK | MB_ICONINFORMATION);
@@ -1702,6 +1826,43 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             Busy = true; Cancel = false; EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE); SetWindowTextW(hClose, L"Cancel");
             std::thread(runInstall, sel, snd, lau, any, true, steps).detach();
+        } else if (LOWORD(wp) == 10 && !Busy && !Installs.empty()) {
+            static std::vector<std::wstring> labels; labels.clear();
+            std::vector<TASKDIALOG_BUTTON> radios;
+            for (size_t i = 0; i < Installs.size(); i++)
+                labels.push_back(L"Phoenix " + w1252(readVer(Installs[i])) + L":  " + Installs[i] + (emuActive(Installs[i]) ? L"   -   Emu ACTIVE" : L"   -   Emu off"));
+            for (size_t i = 0; i < labels.size(); i++) radios.push_back({ (int) (1000 + i), labels[i].c_str() });
+            TASKDIALOG_BUTTON btns[] = {
+                { 201, L"Enable Emu\nUse any joystick or USB transmitter instead of the Phoenix interface cable. Downloads the Emu from flugsimulatoren.ch; "
+                       L"Simulator.exe becomes PhoenixRC.exe, the original PhoenixRC.exe becomes updates.exe." },
+                { 202, L"Disable Emu\nBack to the original files (for the Phoenix interface cable, and before installing Phoenix updates)." },
+            };
+            TASKDIALOGCONFIG tc = { sizeof tc }; tc.hwndParent = h;
+            tc.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_VERIFICATION_FLAG_CHECKED;
+            tc.dwCommonButtons = TDCBF_CANCEL_BUTTON; tc.pszWindowTitle = L"Phoenix RC aio Installer - Emu"; tc.pszMainIcon = TD_INFORMATION_ICON;
+            tc.pszMainInstruction = L"Enable or disable the Emu";
+            tc.pszContent = L"Choose the Phoenix installation. Phoenix must be closed.";
+            tc.cRadioButtons = (UINT) radios.size(); tc.pRadioButtons = radios.data(); tc.nDefaultRadioButton = 1000;
+            tc.cButtons = 2; tc.pButtons = btns; tc.nDefaultButton = IDCANCEL;
+            tc.pszVerificationText = L"Create a desktop shortcut \"Phoenix RC (Emu)\"";
+            tc.pfCallback = [](HWND d, UINT n, WPARAM w, LPARAM, LONG_PTR) -> HRESULT {   // only the button that makes sense for the chosen installation
+                if (n == TDN_CREATED) w = 1000;
+                if (n == TDN_CREATED || n == TDN_RADIO_BUTTON_CLICKED) {
+                    size_t i = w - 1000; bool on = i < Installs.size() && emuActive(Installs[i]);
+                    SendMessageW(d, TDM_ENABLE_BUTTON, 201, !on); SendMessageW(d, TDM_ENABLE_BUTTON, 202, on);
+                    SendMessageW(d, TDM_CLICK_VERIFICATION, !on, FALSE);
+                }
+                return S_OK;
+            };
+            int pick = 0, radio = 1000; BOOL shortcut = TRUE;
+            if (FAILED(TaskDialogIndirect(&tc, &pick, &radio, &shortcut)) || (pick != 201 && pick != 202)) return 0;
+            size_t i = radio - 1000; if (i >= Installs.size()) return 0;
+            while (phoenixRunning())
+                if (MessageBoxW(h, L"Phoenix RC is running. Please close it first.", L"Phoenix RC aio Installer", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) return 0;
+            Busy = true; Cancel = false;
+            EnableWindow(hEmu, FALSE); EnableWindow(hBugfix, FALSE); EnableWindow(hUninstall, FALSE); EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE);
+            addLog(pick == 201 ? L"Enabling the Emu in " + Installs[i] + L" ..." : L"Disabling the Emu in " + Installs[i] + L" ...");
+            std::thread(emuWorker, Installs[i], pick == 201, shortcut != FALSE, false).detach();
         } else if (LOWORD(wp) == 9 && !Busy) {
             Busy = true; Cancel = false;
             EnableWindow(hBugfix, FALSE); EnableWindow(hUninstall, FALSE); EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE);
@@ -1777,6 +1938,7 @@ static int runCli(const wchar_t *logPath, const wchar_t *folder) {
         else if (p == "STEPS") runInstall({}, false, false, false, false, bothSteps);
         else if (p == "SETUP55" || p == "SETUP60") installPhoenix(p == "SETUP55" ? 0 : 1, false);
         else if (p == "PATCHER") openPatcher(false);
+        else if (p == "EMU") { auto in = findInstalls(); if (!in.empty()) emuWorker(in[0], true, false, true); }
         else if (!f) { postLog(L"folder not found: " + std::wstring(folder)); rc = 1; }
         else { std::vector<std::pair<CatItem *, std::string>> sel; collectAll(*f, sel, p.substr(0, p.find('>'))); runInstall(sel, false, false, false, false, noSteps); }
     }
@@ -1787,6 +1949,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     int argc = 0; wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; i++) {
         if (!_wcsicmp(argv[i], L"/ziptest") && i + 2 < argc) { int n = 0; std::wstring e; return zipFolder(argv[i + 1], argv[i + 2], "Settings/", n, e) ? 0 : 1; }
+        if (!_wcsicmp(argv[i], L"/emu") && i + 3 < argc) return emuElevated(argv[i + 1], !_wcsicmp(argv[i + 2], L"on"), argv[i + 3], i + 4 < argc ? argv[i + 4] : L"");
         if (!_wcsicmp(argv[i], L"/bugfix") && i + 1 < argc) return bugfix_patcher_main(GetModuleHandleW(nullptr), argv[i + 1], i + 2 < argc ? argv[i + 2] : nullptr, SW_SHOWNORMAL);   // "/list": test without window
         if (!_wcsicmp(argv[i], L"/uninstall") && i + 1 < argc) {
             std::vector<std::wstring> dirs; for (int j = i + 2; j < argc; j++) dirs.push_back(argv[j]);
@@ -1826,7 +1989,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
         AnyItems[i].rawTarget = AnyDir + L"\\" + w1252(ANY_FILES[i].name);
         AnyItems[i].blockCrc = ANY_CRC[i];
     }
-    StepDir = app + L"\\Program"; SetupDir = app + L"\\PhoenixSetup"; PatchDir = app + L"\\BugfixPatcher";
+    StepDir = app + L"\\Program"; SetupDir = app + L"\\PhoenixSetup"; PatchDir = app + L"\\BugfixPatcher"; EmuDir = app + L"\\PhoenixEmu";
     for (int i = 0; i < 2; i++) {
         StepItems[i].name = STEPS[i].name; StepItems[i].id = STEPS[i].name; StepItems[i].size = STEPS[i].size; StepItems[i].md5 = STEPS[i].md5;
         StepItems[i].file = std::string("Program\\") + STEPS[i].name; StepItems[i].rawTarget = StepDir + L"\\" + w1252(STEPS[i].name);
