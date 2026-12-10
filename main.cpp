@@ -192,7 +192,12 @@ static bool soundsPkg(Pkg &pkg, std::wstring &err) {
 // ScanOld: look for Phoenix 3/4 instead (PhoenixRC.exe is the simulator itself: no Simulator.exe, no PhoenixRC.ver)
 static bool ScanOld = false;
 static bool isPhoenixDir(const std::wstring &d) {
-    if (ScanOld) return exists(d + L"\\PhoenixRC.exe") && !exists(d + L"\\Simulator.exe") && !exists(d + L"\\PhoenixRC.ver");
+    if (ScanOld) {   // a 5.x uninstall leaves the old 3/4 files behind but removes resources\soundEffects (5.x overwrote it) -> not a usable Phoenix
+        if (!exists(d + L"\\PhoenixRC.exe") || exists(d + L"\\Simulator.exe") || exists(d + L"\\PhoenixRC.ver")) return false;
+        WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((d + L"\\resources\\soundEffects\\*.*").c_str(), &fd); bool any = false;
+        if (h != INVALID_HANDLE_VALUE) { do if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) any = true; while (!any && FindNextFileW(h, &fd)); FindClose(h); }
+        return any;
+    }
     return exists(d + L"\\Simulator.exe") && exists(d + L"\\PhoenixRC.exe");
 }
 static std::string readVer(const std::wstring &dir) {   // "6.0.i" from PhoenixRC.ver (Phoenix 5/6)
