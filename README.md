@@ -12,7 +12,7 @@
       /____/       /_/                                        /____/         /____/                              
 ```
 
-# Phoenix RC aio Installer
+# Phoenix RC Toolbox
 
 All-in-one content installer for the RC flight simulator **Phoenix RC** (versions 5.x and 6.0),
 which is no longer maintained by its original developer.
@@ -31,7 +31,7 @@ see [flugsimulatoren.ch](https://www.flugsimulatoren.ch/).
 Download the ZIP from the [Releases](../../releases) page.
 
 1. Close Phoenix RC.
-2. Extract the ZIP and run `Phoenix RC aio Installer.exe`.
+2. Extract the ZIP and run `Phoenix RC Toolbox.exe`.
 3. The installer reads the download catalog and shows it as a tree. For every category you see how
    many items it has, how many are already installed and how much is left to download.
 4. Tick what you want and click **Install selected**. The free disk space and the estimated space
@@ -58,12 +58,12 @@ Already installed items are not downloaded again. You can cancel at any time and
   back to undo).
 - **Existing files are never overwritten.** If a model or site folder already exists (installed
   by hand, or another variant using the same folder), that package is skipped. Skipped packages
-  are remembered in `%LOCALAPPDATA%\Phoenix RC aio Installer\skipped.txt`.
+  are remembered in `%LOCALAPPDATA%\Phoenix RC Toolbox\skipped.txt`.
 - Only a newer version of an already installed package replaces its own files, as Phoenix
   itself would do.
 - Every package is first unpacked into a temporary folder and then moved into place in one step,
   so an interrupted installation never leaves half a model behind.
-- Log: `%LOCALAPPDATA%\Phoenix RC aio Installer\install.log`.
+- Log: `%LOCALAPPDATA%\Phoenix RC Toolbox\install.log`.
 
 ## Updating old Phoenix versions
 
@@ -81,8 +81,8 @@ Nothing is sent anywhere except the normal download requests to the Phoenix down
 
 ## Command line
 
-    "Phoenix RC aio Installer.exe" [/server host[:port]]
-    "Phoenix RC aio Installer.exe" /cli <logfile> ["Category>Subfolder"]
+    "Phoenix RC Toolbox.exe" [/server host[:port]]
+    "Phoenix RC Toolbox.exe" /cli <logfile> ["Category>Subfolder"]
 
 `/cli` runs without a window: it writes a catalog summary to the log file and, with a folder path,
 installs that folder (for testing).

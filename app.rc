@@ -15,11 +15,11 @@ BEGIN
   BEGIN
     BLOCK "040904b0"
     BEGIN
-      VALUE "FileDescription", "Phoenix RC aio Installer"
-      VALUE "ProductName", "Phoenix RC aio Installer"
+      VALUE "FileDescription", "Phoenix RC Toolbox"
+      VALUE "ProductName", "Phoenix RC Toolbox"
       VALUE "FileVersion", PROGRAM_VERSION
       VALUE "ProductVersion", PROGRAM_VERSION
-      VALUE "OriginalFilename", "Phoenix RC aio Installer.exe"
+      VALUE "OriginalFilename", "Phoenix RC Toolbox.exe"
     END
   END
   BLOCK "VarFileInfo"

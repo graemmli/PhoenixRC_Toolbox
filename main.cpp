@@ -1,10 +1,10 @@
-// Phoenix RC aio Installer
+// Phoenix RC Toolbox
 // Reads the download catalog from the Phoenix download server (same protocol as the simulator), compares it with
 // Documents\PhoenixRC\Downloaded\installed.dat and installs whole categories. Engine sounds are built in and go
 // into the Phoenix program folder(s) (needs administrator rights, done by a second, elevated instance).
 //
-//   "Phoenix RC aio Installer.exe" [/server host[:port]]
-//   "Phoenix RC aio Installer.exe" /elevated <logfile> [sounds] [launcher] [docs=<dir>] [step0=<pkg>] [step1=<pkg>]   (internal, elevated)
+//   "Phoenix RC Toolbox.exe" [/server host[:port]]
+//   "Phoenix RC Toolbox.exe" /elevated <logfile> [sounds] [launcher] [docs=<dir>] [step0=<pkg>] [step1=<pkg>]   (internal, elevated)
 //
 // Rules: existing files are never overwritten (except when the catalog has a newer version of an installed package).
 // A model/site package whose folder already exists is skipped (other variant or installed by hand).
@@ -356,7 +356,7 @@ static int applyStep(int i, const std::wstring &pkgPath, const std::wstring &phx
 
 // ---- uninstall helpers
 static bool isPhoenixName(const wchar_t *n) {
-    if (wcsstr(n, L"aio") || wcsstr(n, L"AIO")) return false;
+    if (wcsstr(n, L"aio") || wcsstr(n, L"AIO") || wcsstr(n, L"Toolbox")) return false;   // never ourselves
     return !_wcsnicmp(n, L"Phoenix R", 9) || !_wcsnicmp(n, L"PhoenixRC", 9) || !_wcsnicmp(n, L"Phoenix Builder", 15);
 }
 static bool underAny(const std::wstring &p, const std::vector<std::wstring> &dirs) {
@@ -774,7 +774,7 @@ static const SetupZip SETUPS[2] = {
     { L"5.5.l", L"www.flugsimulatoren.ch", L"/Files/PhoenixRC_5.5.l_Installation.zip", L"PhoenixRC_5.5.l" },
     { L"6.0.i", L"www.flugsimulatoren.ch", L"/Files/PhoenixRC_6.0.i_Installation.zip", L"PhoenixRC_6.0.i" },
 };
-static std::wstring SetupDir;   // %LOCALAPPDATA%\Phoenix RC aio Installer\PhoenixSetup
+static std::wstring SetupDir;   // %LOCALAPPDATA%\Phoenix RC Toolbox\PhoenixSetup
 static bool CatalogOk = false;
 static HFONT hFont;
 static CatFolder Root;
@@ -782,13 +782,13 @@ static std::atomic<bool> Busy{ false }, Cancel{ false };
 static std::string Host = DEFAULT_HOST; static unsigned short Port = DEFAULT_PORT;
 static Pkg Sounds; static bool SoundsOk = false; static std::vector<std::wstring> Installs; static int SoundsMissing = 0;
 static HTREEITEM hSoundsItem = nullptr, hLauncherItem = nullptr;
-static std::wstring PatchDir, EmuDir;   // %LOCALAPPDATA%\Phoenix RC aio Installer\BugfixPatcher
+static std::wstring PatchDir, EmuDir;   // %LOCALAPPDATA%\Phoenix RC Toolbox\BugfixPatcher
 static int LauncherOld = 0, LauncherCurrent = 0;
 static std::vector<std::wstring> OldInstalls; static HTREEITEM hAnyItem = nullptr;
-static std::wstring AnyDir;                           // %LOCALAPPDATA%\Phoenix RC aio Installer\ANY_to_5.0.r
+static std::wstring AnyDir;                           // %LOCALAPPDATA%\Phoenix RC Toolbox\ANY_to_5.0.r
 static CatItem AnyItems[6];
 static CatItem StepItems[2]; static HTREEITEM hStepItem[2] = {};
-static std::wstring StepDir;                          // %LOCALAPPDATA%\Phoenix RC aio Installer\Program
+static std::wstring StepDir;                          // %LOCALAPPDATA%\Phoenix RC Toolbox\Program
 static int stepCount(int i) { int n = 0; for (auto &d : Installs) if (needsStep(readVer(d), i)) n++; return n; }
 static bool belowMin() {   // no Phoenix found, or some Phoenix still too old for the downloads
     if (Installs.empty() || !OldInstalls.empty()) return true;
@@ -827,7 +827,7 @@ static double ratioFor(const std::string &top) {
 
 static FILE *CliLog = nullptr;
 static void postLog(const std::wstring &s) { if (CliLog) { fwprintf(CliLog, L"%ls\n", s.c_str()); fflush(CliLog); return; } PostMessageW(hWnd, WM_LOG, 0, (LPARAM) new std::wstring(s)); }
-static FILE *LogFile = nullptr;   // complete log: %LOCALAPPDATA%\Phoenix RC aio Installer\install.log
+static FILE *LogFile = nullptr;   // complete log: %LOCALAPPDATA%\Phoenix RC Toolbox\install.log
 static void addLog(const std::wstring &s) {
     SYSTEMTIME t; GetLocalTime(&t); wchar_t ts[16]; swprintf(ts, 16, L"%02d:%02d:%02d  ", t.wHour, t.wMinute, t.wSecond);
     std::wstring line = ts + s + L"\r\n";
@@ -1066,7 +1066,7 @@ static bool fileHasMd5(const std::wstring &p, uint32_t size, const std::string &
 static void runElevated(bool sounds, bool launcher, const bool *steps) {
     bool st = steps[0] || steps[1];
     postLog(std::wstring(L"Installing ") + (st ? L"Phoenix update, " : L"") + (sounds ? L"engine sounds, " : L"") + (launcher ? L"launcher, " : L"") + L"(Windows asks for administrator rights) ...");
-    wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring logf = std::wstring(tmp) + L"PhoenixAioInstaller_elevated.log";
+    wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring logf = std::wstring(tmp) + L"PhoenixToolbox_elevated.log";
     DeleteFileW(logf.c_str());
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring args = L"/elevated \"" + logf + L"\"" + (sounds ? L" sounds" : L"") + (launcher ? L" launcher" : L"") + L" \"docs=" + S.phx + L"\"";
@@ -1097,7 +1097,7 @@ static void runElevated(bool sounds, bool launcher, const bool *steps) {
         else swprintf(mb, 600, L"Phoenix Launcher: %d folder(s) could not be updated. See the log.", LauncherOld);
         msg += mb;
     }
-    if (!CliLog) MessageBoxW(hWnd, msg.c_str(), L"Phoenix RC aio Installer", MB_OK | (SoundsMissing || LauncherOld || (st && belowMin()) ? MB_ICONWARNING : MB_ICONINFORMATION));
+    if (!CliLog) MessageBoxW(hWnd, msg.c_str(), L"Phoenix RC Toolbox", MB_OK | (SoundsMissing || LauncherOld || (st && belowMin()) ? MB_ICONWARNING : MB_ICONINFORMATION));
 }
 
 static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool sounds, bool launcher, bool any, bool runAny, const bool *stepsIn) {
@@ -1232,7 +1232,7 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
         while (runAny && phoenixRunning()) {   // the Phoenix installer starts the launcher at its end: it must not run while files are replaced
             postLog(L"Phoenix is running - please close it (launcher and simulator) to continue.");
             if (CliLog || MessageBoxW(hWnd, L"Phoenix RC is running (the Phoenix installer starts it at its end).\n\nPlease close Phoenix completely, then press Retry.\n"
-                                            L"Cancel skips the update.", L"Phoenix RC aio Installer", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) {
+                                            L"Cancel skips the update.", L"Phoenix RC Toolbox", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) {
                 postLog(L"Update skipped: Phoenix was still running."); steps[0] = steps[1] = false; sounds = launcher = false; failed++; break;
             }
         }
@@ -1271,8 +1271,8 @@ static void progress(unsigned long long done, unsigned long long total, const st
 }
 // HTTPS GET into a file, with progress and cancel
 static bool httpGet(const wchar_t *host, const wchar_t *path, const std::wstring &file, const std::wstring &label, std::wstring &err) {
-    HINTERNET ses = WinHttpOpen(L"Phoenix RC aio Installer", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!ses) ses = WinHttpOpen(L"Phoenix RC aio Installer", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET ses = WinHttpOpen(L"Phoenix RC Toolbox", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) ses = WinHttpOpen(L"Phoenix RC Toolbox", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     HINTERNET con = ses ? WinHttpConnect(ses, host, INTERNET_DEFAULT_HTTPS_PORT, 0) : nullptr;
     HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
     bool ok = false; HANDLE f = INVALID_HANDLE_VALUE;
@@ -1494,7 +1494,7 @@ static void emuWorker(std::wstring dir, bool on, bool shortcut, bool test) {
         else { src = EmuDir; if (test) { postLog(L"Test mode: Emu files ready in " + src); delTree(EmuDir); return; } }
     }
     if (ok) {
-        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring logf = std::wstring(tmp) + L"PhoenixAioInstaller_emu.log";
+        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring logf = std::wstring(tmp) + L"PhoenixToolbox_emu.log";
         DeleteFileW(logf.c_str());
         wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
         std::wstring args = L"/emu \"" + logf + L"\" " + (on ? L"on" : L"off") + L" \"" + dir + L"\"" + (on ? L" \"" + src + L"\"" : L"");
@@ -1535,7 +1535,7 @@ static void uninstallPhoenix(bool archive) {
     } else if (archive) postLog(L"No settings folder found - nothing to archive.");
     if (ok) {
         postLog(L"Removing Phoenix (Windows asks for administrator rights) ...");
-        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring logf = std::wstring(tmp) + L"PhoenixAioInstaller_uninstall.log";
+        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring logf = std::wstring(tmp) + L"PhoenixToolbox_uninstall.log";
         DeleteFileW(logf.c_str());
         wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
         std::wstring args = L"/uninstall \"" + logf + L"\""; for (auto &d : dirs) args += L" \"" + d + L"\"";
@@ -1701,9 +1701,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 5, nullptr, nullptr);
         for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hSetupBtn[0], hSetupBtn[1], hUninstall, hBugfix, hEmu, hNoPhoenix }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
         layout();
-        addLog(L"Phoenix RC aio Installer " PROGRAM_VERSION_W);
+        addLog(L"Phoenix RC Toolbox " PROGRAM_VERSION_W);
         addLog(L"Installs into " + S.phx);
-        addLog(L"Complete log: " + knownFolder(CSIDL_LOCAL_APPDATA) + L"\\Phoenix RC aio Installer\\install.log");
+        addLog(L"Complete log: " + knownFolder(CSIDL_LOCAL_APPDATA) + L"\\Phoenix RC Toolbox\\install.log");
         addLog(L"Tick the categories you want and press \"Install selected\". Already installed items are not downloaded again.");
         Busy = true;
         std::thread(loadCatalog).detach();
@@ -1736,7 +1736,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                                 L"\nDo you want to update it to Phoenix 6.0.i now? (download " + fmtBytes(STEPS[1].size) + L")\n\n"
                                 L"Note: 5.5.l and 6.0.i cannot fly together online. You can also do this later - "
                                 L"\"Update Phoenix 5.5.l to 6.0.i\" stays at the top of the list.").c_str(),
-                            L"Phoenix RC aio Installer - update to 6.0.i?", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+                            L"Phoenix RC Toolbox - update to 6.0.i?", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
         if (r == IDYES) {
             TreeView_SetCheckState(hTree, hStepItem[1], TRUE); updateInfo();
             addLog(L"Update to 6.0.i chosen.");
@@ -1786,7 +1786,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             SetWindowTextW(hStatus, t.c_str());
             FLASHWINFO fw = { sizeof fw, h, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0 }; FlashWindowEx(&fw);
             if (t.rfind(L"Done:", 0) == 0 || t.rfind(L"Cancelled:", 0) == 0)
-                MessageBoxW(h, (std::wstring(st) + L"\n\nThe installer is ready again: you can choose more or close it.").c_str(), L"Phoenix RC aio Installer", MB_OK | MB_ICONINFORMATION);
+                MessageBoxW(h, (std::wstring(st) + L"\n\nThe installer is ready again: you can choose more or close it.").c_str(), L"Phoenix RC Toolbox", MB_OK | MB_ICONINFORMATION);
         }
         SetWindowTextW(hClose, L"Close"); EnableWindow(hTree, TRUE);
         for (HWND b : hSetupBtn) EnableWindow(b, TRUE);
@@ -1819,28 +1819,28 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (steps[0] || steps[1]) for (auto &d : Installs) if (emuActive(d)) {
                 MessageBoxW(h, (L"The Emu is enabled in " + d + L".\n\nPhoenix updates replace Simulator.exe and PhoenixRC.exe. "
                                 L"Please disable the Emu first (\"Enable/Disable Emu...\"), then enable it again after the update.").c_str(),
-                            L"Phoenix RC aio Installer", MB_OK | MB_ICONINFORMATION);
+                            L"Phoenix RC Toolbox", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
             if (!sel.empty() && Installs.empty() && OldInstalls.empty()) {
                 MessageBoxW(h, L"No Phoenix RC installation was found on this PC.\n\nModels, schemes and sites need Phoenix 5.5.l or newer. "
-                               L"Please install Phoenix first, then start this installer again.", L"Phoenix RC aio Installer", MB_OK | MB_ICONINFORMATION);
+                               L"Please install Phoenix first, then start this installer again.", L"Phoenix RC Toolbox", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
             if (!sel.empty() && belowMin() && (!steps[0] || (!OldInstalls.empty() && !any))) {
                 MessageBoxW(h, OldInstalls.empty()
                     ? L"Your Phoenix is older than 5.5.l. Models, schemes and sites need at least 5.5.l.\n\nPlease also tick \"Update Phoenix to 5.5.l\" - it is installed first."
                     : L"An old Phoenix 3/4 was found. Models, schemes and sites need at least 5.5.l.\n\nPlease also tick \"Upgrade Phoenix 3/4 to 5.0.r\" and \"Update Phoenix to 5.5.l\" - they are installed first.",
-                    L"Phoenix RC aio Installer", MB_OK | MB_ICONINFORMATION);
+                    L"Phoenix RC Toolbox", MB_OK | MB_ICONINFORMATION);
                 return 0;
             }
             if (!sel.empty() || lau || any || steps[0] || steps[1]) {
                 while (phoenixRunning())
-                    if (MessageBoxW(h, L"Phoenix RC is running. Please close it first (it keeps its own list of installed items).", L"Phoenix RC aio Installer", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) return 0;
+                    if (MessageBoxW(h, L"Phoenix RC is running. Please close it first (it keeps its own list of installed items).", L"Phoenix RC Toolbox", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) return 0;
                 double disk = 0; for (auto &s : sel) disk += s.first->size * ratioFor(s.second);
                 if (disk > (double) freeBytes(S.phx) &&
                     MessageBoxW(h, L"There is probably not enough free disk space for everything you selected.\nInstall anyway? It stops when the disk gets full.",
-                                L"Phoenix RC aio Installer", MB_YESNO | MB_ICONWARNING) != IDYES) return 0;
+                                L"Phoenix RC Toolbox", MB_YESNO | MB_ICONWARNING) != IDYES) return 0;
             }
             Busy = true; Cancel = false; EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE); SetWindowTextW(hClose, L"Cancel");
             std::thread(runInstall, sel, snd, lau, any, true, steps).detach();
@@ -1857,7 +1857,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             };
             TASKDIALOGCONFIG tc = { sizeof tc }; tc.hwndParent = h;
             tc.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_VERIFICATION_FLAG_CHECKED;
-            tc.dwCommonButtons = TDCBF_CANCEL_BUTTON; tc.pszWindowTitle = L"Phoenix RC aio Installer - Emu"; tc.pszMainIcon = TD_INFORMATION_ICON;
+            tc.dwCommonButtons = TDCBF_CANCEL_BUTTON; tc.pszWindowTitle = L"Phoenix RC Toolbox - Emu"; tc.pszMainIcon = TD_INFORMATION_ICON;
             tc.pszMainInstruction = L"Enable or disable the Emu";
             tc.pszContent = L"Choose the Phoenix installation. Phoenix must be closed.";
             tc.cRadioButtons = (UINT) radios.size(); tc.pRadioButtons = radios.data(); tc.nDefaultRadioButton = 1000;
@@ -1876,7 +1876,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             if (FAILED(TaskDialogIndirect(&tc, &pick, &radio, &shortcut)) || (pick != 201 && pick != 202)) return 0;
             size_t i = radio - 1000; if (i >= Installs.size()) return 0;
             while (phoenixRunning())
-                if (MessageBoxW(h, L"Phoenix RC is running. Please close it first.", L"Phoenix RC aio Installer", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) return 0;
+                if (MessageBoxW(h, L"Phoenix RC is running. Please close it first.", L"Phoenix RC Toolbox", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) return 0;
             Busy = true; Cancel = false;
             EnableWindow(hEmu, FALSE); EnableWindow(hBugfix, FALSE); EnableWindow(hUninstall, FALSE); EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE);
             addLog(pick == 201 ? L"Enabling the Emu in " + Installs[i] + L" ..." : L"Disabling the Emu in " + Installs[i] + L" ...");
@@ -1895,11 +1895,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             std::wstring content = list + L"\nRemoved: the program folder(s), the separate Phoenix Builder, Documents\\PhoenixRC (settings and all downloads), "
                                           L"start menu entries and shortcuts, and the uninstall entries in Windows.";
             TASKDIALOGCONFIG tc = { sizeof tc }; tc.hwndParent = h; tc.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION;
-            tc.dwCommonButtons = TDCBF_CANCEL_BUTTON; tc.pszWindowTitle = L"Phoenix RC aio Installer - uninstall Phoenix"; tc.pszMainIcon = TD_WARNING_ICON;
+            tc.dwCommonButtons = TDCBF_CANCEL_BUTTON; tc.pszWindowTitle = L"Phoenix RC Toolbox - uninstall Phoenix"; tc.pszMainIcon = TD_WARNING_ICON;
             tc.pszMainInstruction = L"Uninstall Phoenix RC?"; tc.pszContent = content.c_str(); tc.cButtons = 2; tc.pButtons = btns; tc.nDefaultButton = IDCANCEL;
             int pick = 0; if (FAILED(TaskDialogIndirect(&tc, &pick, nullptr, nullptr)) || (pick != 101 && pick != 102)) return 0;
             while (phoenixRunning())
-                if (MessageBoxW(h, L"Phoenix RC is running. Please close it first.", L"Phoenix RC aio Installer", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) return 0;
+                if (MessageBoxW(h, L"Phoenix RC is running. Please close it first.", L"Phoenix RC Toolbox", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) return 0;
             Busy = true; Cancel = false;
             EnableWindow(hUninstall, FALSE); EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE);
             addLog(pick == 101 ? L"Uninstall Phoenix (settings are archived first) ..." : L"Uninstall Phoenix (everything) ...");
@@ -1916,7 +1916,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_CLOSE:
-        if (Busy && GetWindowTextLengthW(hClose) == 6) { if (MessageBoxW(h, L"Installation is running. Cancel it?", L"Phoenix RC aio Installer", MB_YESNO) == IDYES) Cancel = true; return 0; }
+        if (Busy && GetWindowTextLengthW(hClose) == 6) { if (MessageBoxW(h, L"Installation is running. Cancel it?", L"Phoenix RC Toolbox", MB_YESNO) == IDYES) Cancel = true; return 0; }
         DestroyWindow(h); return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
@@ -1937,7 +1937,7 @@ static void collectAll(CatFolder &f, std::vector<std::pair<CatItem *, std::strin
 }
 static int runCli(const wchar_t *logPath, const wchar_t *folder) {
     CliLog = _wfopen(logPath, L"w, ccs=UTF-8"); if (!CliLog) return 2;
-    postLog(L"Phoenix RC aio Installer " PROGRAM_VERSION_W L" test mode, target " + S.phx);
+    postLog(L"Phoenix RC Toolbox " PROGRAM_VERSION_W L" test mode, target " + S.phx);
     loadCatalog();
     if (Root.kids.empty()) { fclose(CliLog); return 1; }
     for (auto &t : Root.kids) {
@@ -1992,14 +1992,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     S.docs = knownFolder(CSIDL_PERSONAL);
     S.phx = S.docs + L"\\PhoenixRC";
     S.instDat = S.phx + L"\\Downloaded\\installed.dat";
-    std::wstring app = knownFolder(CSIDL_LOCAL_APPDATA) + L"\\Phoenix RC aio Installer";
-    {   // beta builds were called "Phoenix RC Content Installer": keep their skip list and log
-        std::wstring old = knownFolder(CSIDL_LOCAL_APPDATA) + L"\\Phoenix RC Content Installer";
-        if (!exists(app) && exists(old)) MoveFileW(old.c_str(), app.c_str());
+    std::wstring app = knownFolder(CSIDL_LOCAL_APPDATA) + L"\\Phoenix RC Toolbox";
+    {   // earlier names "Phoenix RC Content Installer" / "Phoenix RC aio Installer": keep their skip list and log
+        for (const wchar_t *o : { L"\\Phoenix RC aio Installer", L"\\Phoenix RC Content Installer" }) {
+            std::wstring old = knownFolder(CSIDL_LOCAL_APPDATA) + o;
+            if (!exists(app) && exists(old)) MoveFileW(old.c_str(), app.c_str()); else if (exists(old)) delTree(old);
+        }
         delTree(knownFolder(CSIDL_PERSONAL) + L"\\PhoenixRC\\~ContentInstaller.tmp");
+        delTree(knownFolder(CSIDL_PERSONAL) + L"\\PhoenixRC\\~AioInstaller.tmp");
     }
     makeDirs(app); S.skipDat = app + L"\\skipped.txt";
-    S.stage = S.phx + L"\\~AioInstaller.tmp";
+    S.stage = S.phx + L"\\~Toolbox.tmp";
     AnyDir = app + L"\\ANY_to_5.0.r";
     for (int i = 0; i < 6; i++) {
         AnyItems[i].name = ANY_FILES[i].name; AnyItems[i].id = ANY_FILES[i].name; AnyItems[i].size = ANY_FILES[i].size; AnyItems[i].md5 = ANY_FILES[i].md5;
@@ -2024,11 +2027,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     INITCOMMONCONTROLSEX ic = { sizeof ic, ICC_TREEVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES | ICC_LINK_CLASS }; InitCommonControlsEx(&ic);
     NONCLIENTMETRICSW ncm = { sizeof ncm }; SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
     hFont = CreateFontIndirectW(&ncm.lfMessageFont);
-    WNDCLASSEXW wc = { sizeof wc }; wc.lpfnWndProc = WndProc; wc.hInstance = inst; wc.lpszClassName = L"PhoenixAioInstaller";
+    WNDCLASSEXW wc = { sizeof wc }; wc.lpfnWndProc = WndProc; wc.hInstance = inst; wc.lpszClassName = L"PhoenixRCToolbox";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = (HBRUSH) (COLOR_BTNFACE + 1);
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1)); wc.hIconSm = wc.hIcon;
     RegisterClassExW(&wc);
-    HWND w = CreateWindowExW(0, wc.lpszClassName, L"Phoenix RC aio Installer v" PROGRAM_VERSION_W L" - by cpt sunday flyer - many thanks to www.rcgroups.com", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 800, nullptr, nullptr, inst, nullptr);
+    HWND w = CreateWindowExW(0, wc.lpszClassName, L"Phoenix RC Toolbox v" PROGRAM_VERSION_W L" - by cpt sunday flyer - many thanks to www.rcgroups.com", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 800, nullptr, nullptr, inst, nullptr);
     {   // always top left of the screen's work area: the visible frame 10 px from the edges; 1200 x 800 (at 100 %), never bigger than the screen
         UINT dpi = GetDpiForWindow(w); int gap = MulDiv(10, dpi, 96);
         RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);

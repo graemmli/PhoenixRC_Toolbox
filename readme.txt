@@ -10,7 +10,7 @@
 /_.___/\__, /   \___/ .___/\__/  /____/\__,_/_/ /_/\__,_/\__,_/\__, /  /_/ /_/\__, /\___/_/
       /____/       /_/                                        /____/         /____/
 
-Phoenix RC aio Installer @VERSION@
+Phoenix RC Toolbox @VERSION@
 ==================================
 
 Installs the content of the Phoenix RC download catalog (models, schemes, sites,
@@ -18,7 +18,7 @@ user guides) category by category - and the engine sound collection, which the
 simulator's own download function cannot install.
 
 1. Close Phoenix RC.
-2. Start "Phoenix RC aio Installer.exe".
+2. Start "Phoenix RC Toolbox.exe".
 3. Tick the categories you want and click "Install selected".
    Already installed items are not downloaded again.
 4. Engine sounds: tick "Engine Sounds". Windows asks for administrator rights,
@@ -28,8 +28,8 @@ simulator's own download function cannot install.
 
 Nothing that is already on your PC gets overwritten. You can cancel at any time
 and continue later. Everything is logged to
-%LOCALAPPDATA%\Phoenix RC aio Installer\install.log
+%LOCALAPPDATA%\Phoenix RC Toolbox\install.log
 
 Source code, help and feedback:
-https://github.com/graemmli/PhoenixRC_AIO_Installer
+https://github.com/graemmli/PhoenixRC_Toolbox
 https://www.flugsimulatoren.ch/
