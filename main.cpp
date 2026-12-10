@@ -706,7 +706,7 @@ struct Net {
 
 // ================================================================ GUI state
 enum { WM_LOG = WM_APP + 1, WM_CATALOG, WM_PROGRESS, WM_FINISHED, WM_CHECKCHANGED, WM_RESCANNED, WM_ASK60, WM_BUSYBAR };
-static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hSetupBtn[2], hUninstall, hBugfix, hNoPhoenix, hThanks;
+static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hSetupBtn[2], hUninstall, hBugfix, hNoPhoenix;
 static const wchar_t *THANKS_URL = L"https://www.rcgroups.com/simulators-172/";
 static const wchar_t *PHOENIX_URL = L"https://www.flugsimulatoren.ch";
 // complete Phoenix installers (original 5.5.k ISO with the updates applied), offered when no Phoenix is installed
@@ -1513,7 +1513,6 @@ static void layout() {
     MoveWindow(hSetupBtn[1], gx + gw + m, H - m - bh, gw, bh, TRUE);
     MoveWindow(hUninstall, gx + gw + m, H - m - bh, gw, bh, TRUE);
     MoveWindow(hBugfix, gx, H - m - bh, gw, bh, TRUE);
-    MoveWindow(hThanks, m, H - m - bh + (bh - fh) / 2, gx - 2 * m, fh + 2, TRUE);
     MoveWindow(hClose, W - m - bw, H - m - bh, bw, bh, TRUE);
 }
 
@@ -1542,9 +1541,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             L"5.5.l or 6.0.i? Both work online, but 5.5.l and 6.0.i cannot fly together in one session. 5.5.l can be updated to 6.0.i later.\n\n"
             L"After the Phoenix installation this window offers the models, schemes, sites and engine sounds.",
             WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 5, nullptr, nullptr);
-        hThanks = CreateWindowExW(0, WC_LINK, L"Many thanks to <a href=\"https://www.rcgroups.com/simulators-172/\">www.rcgroups.com</a>",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 6, nullptr, nullptr);
-        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hSetupBtn[0], hSetupBtn[1], hUninstall, hBugfix, hNoPhoenix, hThanks }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
+        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hSetupBtn[0], hSetupBtn[1], hUninstall, hBugfix, hNoPhoenix }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
         layout();
         addLog(L"Phoenix RC aio Installer " PROGRAM_VERSION_W);
         addLog(L"Installs into " + S.phx);
@@ -1637,7 +1634,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_NOTIFY: {
         auto *nm = (NMHDR *) lp;
-        if ((nm->hwndFrom == hNoPhoenix || nm->hwndFrom == hThanks) && (nm->code == NM_CLICK || nm->code == NM_RETURN)) {
+        if (nm->hwndFrom == hNoPhoenix && (nm->code == NM_CLICK || nm->code == NM_RETURN)) {
             ShellExecuteW(h, L"open", ((NMLINK *) lp)->item.szUrl, nullptr, nullptr, SW_SHOWNORMAL);
             return 0;
         }
@@ -1819,7 +1816,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = (HBRUSH) (COLOR_BTNFACE + 1);
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1)); wc.hIconSm = wc.hIcon;
     RegisterClassExW(&wc);
-    HWND w = CreateWindowExW(0, wc.lpszClassName, L"Phoenix RC aio Installer v" PROGRAM_VERSION_W L" - by cpt sunday flyer", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 800, nullptr, nullptr, inst, nullptr);
+    HWND w = CreateWindowExW(0, wc.lpszClassName, L"Phoenix RC aio Installer v" PROGRAM_VERSION_W L" - by cpt sunday flyer - many thanks to www.rcgroups.com", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 800, nullptr, nullptr, inst, nullptr);
     UINT dpi = GetDpiForWindow(w); SetWindowPos(w, nullptr, 0, 0, MulDiv(1000, dpi, 96), MulDiv(800, dpi, 96), SWP_NOMOVE | SWP_NOZORDER);
     ShowWindow(w, show); UpdateWindow(w);
     MSG m; while (GetMessageW(&m, nullptr, 0, 0)) { if (!IsDialogMessageW(w, &m)) { TranslateMessage(&m); DispatchMessageW(&m); } }
