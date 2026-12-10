@@ -550,7 +550,8 @@ struct Net {
 
 // ================================================================ GUI state
 enum { WM_LOG = WM_APP + 1, WM_CATALOG, WM_PROGRESS, WM_FINISHED, WM_CHECKCHANGED, WM_RESCANNED };
-static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hGetPhoenix;
+static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hGetPhoenix, hNoPhoenix, hThanks;
+static const wchar_t *THANKS_URL = L"https://www.rcgroups.com/simulators-172/";
 static const wchar_t *PHOENIX_URL = L"https://www.flugsimulatoren.ch";
 static bool CatalogOk = false;
 static HFONT hFont;
@@ -1024,10 +1025,9 @@ static void buildTree() {
     hSoundsItem = hLauncherItem = hAnyItem = hStepItem[0] = hStepItem[1] = nullptr;
     bool none = Installs.empty() && OldInstalls.empty();
     ShowWindow(hGetPhoenix, none ? SW_SHOW : SW_HIDE);
+    ShowWindow(hNoPhoenix, none ? SW_SHOW : SW_HIDE);   // text with a clickable link instead of the tree
+    ShowWindow(hTree, none ? SW_HIDE : SW_SHOW);
     if (none) {
-        addPlain(L"No Phoenix RC installation was found on this PC.");
-        addPlain(L"Install Phoenix RC first: press \"Download Phoenix RC\" below (www.flugsimulatoren.ch).");
-        addPlain(L"Then come back here - this installer looks for Phoenix again and offers the updates and downloads.");
     } else if (belowMin()) {
         for (auto &d : OldInstalls) addPlain(L"Phoenix 3/4 found: " + d);
         for (auto &d : Installs) { std::string v = readVer(d); addPlain(L"Phoenix " + (v.empty() ? std::wstring(L"?") : w1252(v)) + L" found: " + d); }
@@ -1064,8 +1064,12 @@ static void layout() {
     MoveWindow(hProg, m, y, W - 2 * m, D(18), TRUE); y += D(18) + 2;
     MoveWindow(hStatus, m, y, W - 2 * m, sh, TRUE); y += sh + m / 2;
     MoveWindow(hLog, m, y, W - 2 * m, lh, TRUE);
+    RECT tr; GetWindowRect(hTree, &tr); MapWindowPoints(nullptr, hWnd, (POINT *) &tr, 2);
+    MoveWindow(hNoPhoenix, tr.left + D(12), tr.top + D(12), tr.right - tr.left - D(24), tr.bottom - tr.top - D(24), TRUE);
     MoveWindow(hInstall, W - 2 * m - 2 * bw, H - m - bh, bw, bh, TRUE);
-    MoveWindow(hGetPhoenix, m, H - m - bh, bw + D(60), bh, TRUE);
+    int gw = bw + D(60), gx = W - 3 * m - 2 * bw - gw;
+    MoveWindow(hGetPhoenix, gx, H - m - bh, gw, bh, TRUE);
+    MoveWindow(hThanks, m, H - m - bh + (bh - fh) / 2, gx - 2 * m, fh + 2, TRUE);
     MoveWindow(hClose, W - m - bw, H - m - bh, bw, bh, TRUE);
 }
 
@@ -1084,7 +1088,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         hInstall = CreateWindowExW(0, L"BUTTON", L"Install selected", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON | WS_DISABLED, 0, 0, 0, 0, h, (HMENU) 2, nullptr, nullptr);
         hClose = CreateWindowExW(0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 3, nullptr, nullptr);
         hGetPhoenix = CreateWindowExW(0, L"BUTTON", L"Download Phoenix RC", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 4, nullptr, nullptr);
-        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hGetPhoenix }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
+        hNoPhoenix = CreateWindowExW(0, WC_LINK,
+            L"No Phoenix RC installation was found on this PC.\n\n"
+            L"Install Phoenix RC first. Download it from <a href=\"https://www.flugsimulatoren.ch\">www.flugsimulatoren.ch</a> "
+            L"(or press \"Download Phoenix RC\" below).\n\n"
+            L"Then come back to this window: the installer looks for Phoenix again and offers the updates and the downloads.",
+            WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 5, nullptr, nullptr);
+        hThanks = CreateWindowExW(0, WC_LINK, L"Many thanks to <a href=\"https://www.rcgroups.com/simulators-172/\">www.rcgroups.com</a>",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 6, nullptr, nullptr);
+        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hGetPhoenix, hNoPhoenix, hThanks }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
         layout();
         addLog(L"Phoenix RC aio Installer " PROGRAM_VERSION_W);
         addLog(L"Installs into " + S.phx);
@@ -1138,6 +1150,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_NOTIFY: {
         auto *nm = (NMHDR *) lp;
+        if ((nm->hwndFrom == hNoPhoenix || nm->hwndFrom == hThanks) && (nm->code == NM_CLICK || nm->code == NM_RETURN)) {
+            ShellExecuteW(h, L"open", ((NMLINK *) lp)->item.szUrl, nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        }
         if (nm->hwndFrom == hTree && nm->code == TVN_ITEMCHANGEDW && !InCheck) {
             auto *ic = (NMTVITEMCHANGE *) lp;
             if ((ic->uStateNew ^ ic->uStateOld) & TVIS_STATEIMAGEMASK) PostMessageW(h, WM_CHECKCHANGED, 0, (LPARAM) ic->hItem);
@@ -1274,14 +1290,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     readIdList(S.instDat, S.installed); readIdList(S.skipDat, S.skipped);
 
     for (int i = 1; i < argc; i++) if (!_wcsicmp(argv[i], L"/cli") && i + 1 < argc) return runCli(argv[i + 1], i + 2 < argc ? argv[i + 2] : nullptr);
-    INITCOMMONCONTROLSEX ic = { sizeof ic, ICC_TREEVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES }; InitCommonControlsEx(&ic);
+    INITCOMMONCONTROLSEX ic = { sizeof ic, ICC_TREEVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES | ICC_LINK_CLASS }; InitCommonControlsEx(&ic);
     NONCLIENTMETRICSW ncm = { sizeof ncm }; SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
     hFont = CreateFontIndirectW(&ncm.lfMessageFont);
     WNDCLASSEXW wc = { sizeof wc }; wc.lpfnWndProc = WndProc; wc.hInstance = inst; wc.lpszClassName = L"PhoenixAioInstaller";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = (HBRUSH) (COLOR_BTNFACE + 1);
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1)); wc.hIconSm = wc.hIcon;
     RegisterClassExW(&wc);
-    HWND w = CreateWindowExW(0, wc.lpszClassName, L"Phoenix RC aio Installer " PROGRAM_VERSION_W, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 800, nullptr, nullptr, inst, nullptr);
+    HWND w = CreateWindowExW(0, wc.lpszClassName, L"Phoenix RC aio Installer v" PROGRAM_VERSION_W L" - by cpt sunday flyer", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 800, nullptr, nullptr, inst, nullptr);
     UINT dpi = GetDpiForWindow(w); SetWindowPos(w, nullptr, 0, 0, MulDiv(1000, dpi, 96), MulDiv(800, dpi, 96), SWP_NOMOVE | SWP_NOZORDER);
     ShowWindow(w, show); UpdateWindow(w);
     MSG m; while (GetMessageW(&m, nullptr, 0, 0)) { if (!IsDialogMessageW(w, &m)) { TranslateMessage(&m); DispatchMessageW(&m); } }
