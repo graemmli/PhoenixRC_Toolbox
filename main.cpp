@@ -1419,16 +1419,16 @@ static std::wstring findFile(const std::wstring &dir, const std::wstring &prefix
     FindClose(h); return hit;
 }
 // The patcher window itself is the BugfixPatcher's own code (../PhoenixD3D9Fix/patcher.c, built in with -DPATCHER_EMBED); it runs in an
-// elevated instance of this program (/bugfix <dll>). The fix DLL is not built in: it comes from the BugfixPatcher release on GitHub.
-static const wchar_t *PATCHER_ZIP_HOST = L"github.com";
-static const wchar_t *PATCHER_ZIP_PATH = L"/graemmli/PhoenixRC_BugFixPatcher/releases/download/v1.0/Phoenix_RC_BugfixPatcher_1.0.zip";
+// elevated instance of this program (/bugfix <dll>). The fix DLL (X3DAudio1_7.dll 2.7 from the BugfixPatcher 1.0 release) is built in too
+// (resource FIX_DLL) and written to PatchDir for that instance.
 static void openPatcher(bool start) {
     delTree(PatchDir); makeDirs(PatchDir);
-    std::wstring err, zip = PatchDir + L"\\patcher.zip", dll;
-    postLog(L"Bugfix Patcher: fetching the fix DLL from https://" + std::wstring(PATCHER_ZIP_HOST) + PATCHER_ZIP_PATH + L" ...");
-    if (!httpGet(PATCHER_ZIP_HOST, PATCHER_ZIP_PATH, zip, L"Downloading the fix DLL", err)) postLog(L"Bugfix Patcher NOT opened: " + err);
-    else if (!unzipAll(zip, PatchDir, err)) postLog(L"Bugfix Patcher NOT opened: " + err);
-    else if ((dll = findFile(PatchDir, L"X3DAudio1_7", L".dll", 2)).empty()) postLog(L"Bugfix Patcher NOT opened: the fix DLL is missing in the download");
+    std::wstring dll = PatchDir + L"\\X3DAudio1_7.dll", err;
+    HRSRC r = FindResourceW(nullptr, L"FIX_DLL", MAKEINTRESOURCEW(10)); HGLOBAL g = r ? LoadResource(nullptr, r) : nullptr;
+    const void *d = g ? LockResource(g) : nullptr; DWORD n = r ? SizeofResource(nullptr, r) : 0; bool ok = false;
+    HANDLE f = d && n ? CreateFileW(dll.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr) : INVALID_HANDLE_VALUE;
+    if (f != INVALID_HANDLE_VALUE) { DWORD w = 0; ok = WriteFile(f, d, n, &w, nullptr) && w == n; CloseHandle(f); }
+    if (!ok || !exists(dll)) postLog(L"Bugfix Patcher NOT opened: cannot write the fix DLL to " + dll + L" (blocked by a virus scanner?)");
     else if (!start) postLog(L"Test mode: fix DLL ready: " + dll);
     else {
         postLog(L"Bugfix Patcher open (administrator rights needed) - choose the fixes, press Apply, then close it.");

@@ -19,7 +19,7 @@ in one place. Phoenix is no longer maintained by its original developer; this is
 tool by cpt sunday flyer, who also runs the revived Phoenix RC online servers – see
 [flugsimulatoren.ch](https://www.flugsimulatoren.ch/).
 
-**Version 0.9 beta** – please report problems on [RCGroups](https://www.rcgroups.com/simulators-172/)
+**Version 0.9.1 beta** – please report problems on [RCGroups](https://www.rcgroups.com/simulators-172/)
 or here on GitHub.
 
 ## Download and start
@@ -54,7 +54,7 @@ Every block is checked while it arrives; a damaged block is fetched again on its
 - **Bugfix Patcher** (Phoenix 5.5.l and 6.0.i) – the window of the
   [Phoenix RC BugfixPatcher](https://github.com/graemmli/PhoenixRC_BugFixPatcher): fixes ghost
   models and missing sticks after UAC prompts, the FPS drop of 6.0 in online mode and the
-  XAudio sound crashes. The fix DLL comes from that project's GitHub release.
+  XAudio sound crashes. Its fix DLL (X3DAudio1_7.dll 2.7, from the BugfixPatcher 1.0 release) is built in.
 - **Emu** – lets Phoenix run with any joystick or USB transmitter instead of the Phoenix
   interface cable. It is *PhoenixEmu*, a third-party tool from 2006 (`launcher.exe` +
   `phnxdll.dll`), built into the exe. *Enable/Disable Emu...* sets it up as described in its
@@ -79,7 +79,7 @@ Every block is checked while it arrives; a damaged block is fetched again on its
 - Log: `%LOCALAPPDATA%\Phoenix RC Toolbox\install.log`.
 
 Connections: the Phoenix download server (catalog, content, updates – the same requests the
-simulator makes), www.flugsimulatoren.ch (Phoenix installers) and github.com (Bugfix Patcher DLL).
+simulator makes) and www.flugsimulatoren.ch (Phoenix installers).
 Nothing else is sent anywhere.
 
 ## Virus warnings
@@ -102,7 +102,7 @@ installs that folder (for testing).
 Windows 64-bit, built with MinGW-w64 (posix threads, C++17), zlib and WinHTTP. The network part
 needs RakNet with the wire format of the original Phoenix servers (RakNet 3.82). Not part of this
 repository: RakNet, the engine sound package, the original launcher and the Emu files (resources
-in `app.rc`), and `patcher.c` from the BugfixPatcher repository.
+in `app.rc`), and `patcher.c` + the fix DLL from the BugfixPatcher repository.
 
 ## Credits
 
