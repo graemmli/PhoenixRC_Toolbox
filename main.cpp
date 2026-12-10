@@ -706,7 +706,7 @@ struct Net {
 
 // ================================================================ GUI state
 enum { WM_LOG = WM_APP + 1, WM_CATALOG, WM_PROGRESS, WM_FINISHED, WM_CHECKCHANGED, WM_RESCANNED, WM_ASK60, WM_BUSYBAR };
-static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hSetupBtn[2], hUninstall, hBugfix, hNoPhoenix;
+static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hSetupBtn[2], hUninstall, hBugfix, hNoPhoenix, hThanks;
 static const wchar_t *THANKS_URL = L"https://www.rcgroups.com/simulators-172/";
 static const wchar_t *PHOENIX_URL = L"https://www.flugsimulatoren.ch";
 // complete Phoenix installers (original 5.5.k ISO with the updates applied), offered when no Phoenix is installed
@@ -1501,7 +1501,12 @@ static void layout() {
     int lh = H / 3; if (lh < D(160)) lh = D(160);
     MoveWindow(hTree, m, m, W - 2 * m, H - 5 * m - bh - ih - lh - sh - D(18), TRUE);
     int y = H - m - bh - lh - m - sh - D(18) - m - ih;
-    MoveWindow(hInfo, m, y, W - 2 * m, ih, TRUE); y += ih + m;
+    {   // link to the RCGroups thread at the right end of the info lines
+        int tw = D(290);
+        MoveWindow(hInfo, m, y, W - 3 * m - tw, ih, TRUE);
+        MoveWindow(hThanks, W - m - tw, y, tw, fh + 2, TRUE);
+    }
+    y += ih + m;
     MoveWindow(hProg, m, y, W - 2 * m, D(18), TRUE); y += D(18) + 2;
     MoveWindow(hStatus, m, y, W - 2 * m, sh, TRUE); y += sh + m / 2;
     MoveWindow(hLog, m, y, W - 2 * m, lh, TRUE);
@@ -1533,6 +1538,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         hSetupBtn[0] = CreateWindowExW(0, L"BUTTON", L"Install Phoenix 5.5.l", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 4, nullptr, nullptr);
         hSetupBtn[1] = CreateWindowExW(0, L"BUTTON", L"Install Phoenix 6.0.i", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 7, nullptr, nullptr);
         hUninstall = CreateWindowExW(0, L"BUTTON", L"Uninstall Phoenix...", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 8, nullptr, nullptr);
+        hThanks = CreateWindowExW(0, WC_LINK, L"Many thanks to <a href=\"https://www.rcgroups.com/forums/showthread.php?2382571-User-Built-Models-for-PhoenixRC\">www.rcgroups.com</a>",
+                                  WS_CHILD | WS_VISIBLE | LWS_RIGHT, 0, 0, 0, 0, h, nullptr, nullptr, nullptr);
         hBugfix = CreateWindowExW(0, L"BUTTON", L"Bugfix Patcher...", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 9, nullptr, nullptr);
         hNoPhoenix = CreateWindowExW(0, WC_LINK,
             L"No Phoenix RC installation was found on this PC.\n\n"
@@ -1541,7 +1548,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             L"5.5.l or 6.0.i? Both work online, but 5.5.l and 6.0.i cannot fly together in one session. 5.5.l can be updated to 6.0.i later.\n\n"
             L"After the Phoenix installation this window offers the models, schemes, sites and engine sounds.",
             WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 5, nullptr, nullptr);
-        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hSetupBtn[0], hSetupBtn[1], hUninstall, hBugfix, hNoPhoenix }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
+        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hSetupBtn[0], hSetupBtn[1], hUninstall, hBugfix, hNoPhoenix, hThanks }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
         layout();
         addLog(L"Phoenix RC aio Installer " PROGRAM_VERSION_W);
         addLog(L"Installs into " + S.phx);
@@ -1634,7 +1641,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_NOTIFY: {
         auto *nm = (NMHDR *) lp;
-        if (nm->hwndFrom == hNoPhoenix && (nm->code == NM_CLICK || nm->code == NM_RETURN)) {
+        if ((nm->hwndFrom == hNoPhoenix || nm->hwndFrom == hThanks) && (nm->code == NM_CLICK || nm->code == NM_RETURN)) {
             ShellExecuteW(h, L"open", ((NMLINK *) lp)->item.szUrl, nullptr, nullptr, SW_SHOWNORMAL);
             return 0;
         }
