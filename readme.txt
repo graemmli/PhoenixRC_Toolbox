@@ -23,6 +23,8 @@ simulator's own download function cannot install.
    Already installed items are not downloaded again.
 4. Engine sounds: tick "Engine Sounds". Windows asks for administrator rights,
    because the sounds go into the Phoenix program folder.
+5. Launcher: tick "Phoenix Launcher 1.2" to update an old launcher to the
+   newest original one (the old file is kept as PhoenixRC.exe.orig).
 
 Nothing that is already on your PC gets overwritten. You can cancel at any time
 and continue later. Everything is logged to

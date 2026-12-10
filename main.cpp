@@ -4,7 +4,7 @@
 // into the Phoenix program folder(s) (needs administrator rights, done by a second, elevated instance).
 //
 //   "Phoenix RC aio Installer.exe" [/server host[:port]]
-//   "Phoenix RC aio Installer.exe" /installsounds <logfile>      (internal, elevated)
+//   "Phoenix RC aio Installer.exe" /elevated <logfile> [sounds] [launcher]      (internal, elevated)
 //
 // Rules: existing files are never overwritten (except when the catalog has a newer version of an installed package).
 // A model/site package whose folder already exists is skipped (other variant or installed by hand).
@@ -248,14 +248,61 @@ static int missingSounds(const Pkg &s, const std::wstring &dir) {
     int m = 0; for (auto &f : s.files) if (f.loc == 0) { std::wstring t = safeJoin(dir, f.rel); if (!t.empty() && !exists(t)) m++; }
     return m;
 }
-// elevated instance: write missing sound files into every install, log to file. Exit code = number of errors.
-static int installSoundsElevated(const wchar_t *logPath) {
+// ---- launcher (original PhoenixRC.exe of the developer, newest version 1.2, resource "LAUNCHER")
+static bool launcherRes(const unsigned char *&b, DWORD &n) {
+    HRSRC r = FindResourceW(nullptr, L"LAUNCHER", MAKEINTRESOURCEW(10));
+    HGLOBAL g = r ? LoadResource(nullptr, r) : nullptr;
+    b = g ? (const unsigned char *) LockResource(g) : nullptr; n = r ? SizeofResource(nullptr, r) : 0;
+    return b && n;
+}
+enum { LA_CURRENT, LA_OLD, LA_OTHER };
+// LA_OTHER = no v5/v6 launcher (Phoenix 4: PhoenixRC.exe is the simulator itself) -> never touched
+static int launcherState(const std::wstring &dir) {
+    std::wstring exe = dir + L"\\PhoenixRC.exe";
+    const unsigned char *b; DWORD n; if (!launcherRes(b, n)) return LA_OTHER;
+    HANDLE f = CreateFileW(exe.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return LA_OTHER;
+    LARGE_INTEGER sz; GetFileSizeEx(f, &sz); bool same = false;
+    if (sz.QuadPart == n) { std::vector<unsigned char> d(n); DWORD r = 0; same = ReadFile(f, d.data(), n, &r, nullptr) && r == n && !memcmp(d.data(), b, n); }
+    CloseHandle(f);
+    if (same) return LA_CURRENT;
+    DWORD h = 0, vs = GetFileVersionInfoSizeW(exe.c_str(), &h); if (!vs) return LA_OTHER;
+    std::vector<unsigned char> vi(vs); if (!GetFileVersionInfoW(exe.c_str(), 0, vs, vi.data())) return LA_OTHER;
+    struct LC { WORD lang, cp; } *tr = nullptr; UINT tl = 0;
+    if (!VerQueryValueW(vi.data(), L"\\VarFileInfo\\Translation", (void **) &tr, &tl) || tl < sizeof(LC)) return LA_OTHER;
+    wchar_t q[100]; swprintf(q, 100, L"\\StringFileInfo\\%04x%04x\\FileDescription", tr->lang, tr->cp);
+    wchar_t *desc = nullptr; UINT dl = 0;
+    if (!VerQueryValueW(vi.data(), q, (void **) &desc, &dl) || !desc) return LA_OTHER;
+    return !_wcsicmp(desc, L"Launcher") ? LA_OLD : LA_OTHER;
+}
+
+// elevated instance: engine sounds and/or launcher into every install, log to file. Exit code = number of errors.
+static int installElevated(const wchar_t *logPath, bool doSounds, bool doLauncher) {
     FILE *log = _wfopen(logPath, L"w, ccs=UTF-8");
     auto L = [&](const std::wstring &s) { if (log) { fwprintf(log, L"%ls\n", s.c_str()); fflush(log); } };
-    Pkg s; std::wstring err;
-    if (!soundsPkg(s, err)) { L(L"ERROR: " + err); if (log) fclose(log); return 1; }
     auto inst = findInstalls(); int errors = 0;
     if (inst.empty()) { L(L"ERROR: no Phoenix installation found"); errors++; }
+    if (doLauncher) {
+        const unsigned char *b; DWORD n;
+        if (!launcherRes(b, n)) { L(L"Launcher: ERROR, data missing in the installer"); errors++; }
+        else for (auto &dir : inst) {
+            int st = launcherState(dir);
+            if (st == LA_CURRENT) { L(L"Launcher: " + dir + L": already up to date"); continue; }
+            if (st == LA_OTHER) { L(L"Launcher: " + dir + L": not a Phoenix 5/6 launcher, left alone"); continue; }
+            std::wstring exe = dir + L"\\PhoenixRC.exe", orig = exe + L".orig", tmp = exe + L".new";
+            if (!writeFile(tmp, b, n, true)) { L(L"Launcher: " + dir + L": ERROR, could not write"); errors++; continue; }
+            bool kept = exists(orig) || MoveFileW(exe.c_str(), orig.c_str());   // keep the first original only
+            if (!MoveFileExW(tmp.c_str(), exe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                DeleteFileW(tmp.c_str());
+                if (!exists(exe) && exists(orig)) MoveFileW(orig.c_str(), exe.c_str());
+                L(L"Launcher: " + dir + L": ERROR, PhoenixRC.exe could not be replaced (is Phoenix running?)"); errors++; continue;
+            }
+            L(L"Launcher: " + dir + L": updated to 1.2" + (kept ? L" (old one kept as PhoenixRC.exe.orig)" : L""));
+        }
+    }
+    if (!doSounds) { if (log) fclose(log); return errors; }
+    Pkg s; std::wstring err;
+    if (!soundsPkg(s, err)) { L(L"ERROR: " + err); if (log) fclose(log); return errors + 1; }
     for (auto &dir : inst) {
         int wrote = 0, had = 0, failed = 0;
         for (auto &f : s.files) {
@@ -265,7 +312,7 @@ static int installSoundsElevated(const wchar_t *logPath) {
             if (exists(t)) { had++; continue; }
             if (writeFile(t, s.payload.data() + f.off, f.size, false)) wrote++; else { failed++; L(L"  could not write " + t); }
         }
-        wchar_t b[512]; swprintf(b, 512, L"%ls: %d sound files installed, %d already there%ls", dir.c_str(), wrote, had, failed ? L", ERRORS" : L"");
+        wchar_t b[512]; swprintf(b, 512, L"Engine sounds: %ls: %d sound files installed, %d already there%ls", dir.c_str(), wrote, had, failed ? L", ERRORS" : L"");
         L(b); errors += failed;
     }
     if (log) fclose(log);
@@ -421,7 +468,16 @@ static CatFolder Root;
 static std::atomic<bool> Busy{ false }, Cancel{ false };
 static std::string Host = DEFAULT_HOST; static unsigned short Port = DEFAULT_PORT;
 static Pkg Sounds; static bool SoundsOk = false; static std::vector<std::wstring> Installs; static int SoundsMissing = 0;
-static HTREEITEM hSoundsItem = nullptr;
+static HTREEITEM hSoundsItem = nullptr, hLauncherItem = nullptr;
+static int LauncherOld = 0, LauncherCurrent = 0;
+static void countLaunchers() { LauncherOld = LauncherCurrent = 0; for (auto &d : Installs) { int s = launcherState(d); if (s == LA_OLD) LauncherOld++; if (s == LA_CURRENT) LauncherCurrent++; } }
+static std::wstring launcherLabel() {
+    wchar_t b[300];
+    if (LauncherOld) swprintf(b, 300, L"Phoenix Launcher 1.2 (built in, original)   (update for %d Phoenix folder(s), needs administrator rights)", LauncherOld);
+    else if (LauncherCurrent) swprintf(b, 300, L"Phoenix Launcher 1.2 (built in, original)   (up to date in %d Phoenix folder(s))", LauncherCurrent);
+    else swprintf(b, 300, L"Phoenix Launcher 1.2 (built in, original)   - no Phoenix 5/6 installation found");
+    return b;
+}
 static bool InCheck = false;
 // unpacked size relative to package size (measured on the catalog of 10.12.2026), per top category
 static double ratioFor(const std::string &top) {
@@ -498,10 +554,11 @@ static void updateInfo() {
     wchar_t b[600];
     swprintf(b, 600, L"Target: %ls      Free: %ls\r\nSelected: %d packages, download %ls, about %ls on disk%ls%ls",
              S.phx.c_str(), fmtBytes(fr).c_str(), (int) sel.size(), fmtBytes(dl).c_str(), fmtBytes((unsigned long long) disk).c_str(),
-             isChecked(hSoundsItem) && SoundsMissing ? L"  + engine sounds" : L"",
+             isChecked(hSoundsItem) && SoundsMissing ? (isChecked(hLauncherItem) && LauncherOld ? L"  + engine sounds + launcher" : L"  + engine sounds") :
+             isChecked(hLauncherItem) && LauncherOld ? L"  + launcher" : L"",
              disk > (double) fr ? L"   - NOT ENOUGH FREE SPACE" : L"");
     SetWindowTextW(hInfo, b);
-    EnableWindow(hInstall, !Busy && (!sel.empty() || (isChecked(hSoundsItem) && SoundsMissing)));
+    EnableWindow(hInstall, !Busy && (!sel.empty() || (isChecked(hSoundsItem) && SoundsMissing) || (isChecked(hLauncherItem) && LauncherOld)));
 }
 static void checkChildren(HTREEITEM h, bool on) {
     for (HTREEITEM c = TreeView_GetChild(hTree, h); c; c = TreeView_GetNextSibling(hTree, c)) { TreeView_SetCheckState(hTree, c, on); checkChildren(c, on); }
@@ -527,6 +584,7 @@ static void loadCatalog() {
     if (!SoundsOk) postLog(L"Engine sounds: " + e2);
     Installs = findInstalls(); SoundsMissing = 0;
     for (auto &d : Installs) { int m = missingSounds(Sounds, d); SoundsMissing += m; postLog(L"Phoenix found: " + d); }
+    countLaunchers();
     PostMessageW(hWnd, WM_CATALOG, 1, 0);
 }
 
@@ -613,27 +671,36 @@ static bool installOne(Xfer &x, int &ok, int &skipped, int &failed) {
     return true;
 }
 
-static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool sounds) {
+static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool sounds, bool launcher) {
     int ok = 0, skipped = 0, failed = 0; bool stop = false;
     unsigned long long total = 0, done = 0; for (auto &s : sel) total += s.first->size;
-    if (sounds) {
-        postLog(L"Installing engine sounds (Windows asks for administrator rights) ...");
-        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring logf = std::wstring(tmp) + L"PhoenixAioInstaller_sounds.log";
+    if (sounds || launcher) {
+        postLog(std::wstring(L"Installing ") + (sounds && launcher ? L"engine sounds and launcher" : sounds ? L"engine sounds" : L"launcher") + L" (Windows asks for administrator rights) ...");
+        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring logf = std::wstring(tmp) + L"PhoenixAioInstaller_elevated.log";
         DeleteFileW(logf.c_str());
         wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring args = L"/installsounds \"" + logf + L"\"";
+        std::wstring args = L"/elevated \"" + logf + L"\"" + (sounds ? L" sounds" : L"") + (launcher ? L" launcher" : L"");
         SHELLEXECUTEINFOW se = { sizeof se }; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"runas"; se.lpFile = exe; se.lpParameters = args.c_str(); se.nShow = SW_HIDE;
-        if (!ShellExecuteExW(&se) || !se.hProcess) postLog(L"Engine sounds: not installed (administrator rights refused).");
+        if (!ShellExecuteExW(&se) || !se.hProcess) postLog(L"Not installed: administrator rights refused.");
         else {
             WaitForSingleObject(se.hProcess, INFINITE); CloseHandle(se.hProcess);
             FILE *f = _wfopen(logf.c_str(), L"r, ccs=UTF-8");
-            if (f) { wchar_t line[1024]; while (fgetws(line, 1024, f)) { size_t n = wcslen(line); while (n && (line[n - 1] == L'\n' || line[n - 1] == L'\r')) line[--n] = 0; postLog(L"Engine sounds: " + std::wstring(line)); } fclose(f); }
-            int before = SoundsMissing;
+            if (f) { wchar_t line[1024]; while (fgetws(line, 1024, f)) { size_t n = wcslen(line); while (n && (line[n - 1] == L'\n' || line[n - 1] == L'\r')) line[--n] = 0; postLog(line); } fclose(f); }
+            int before = SoundsMissing, oldBefore = LauncherOld;
             SoundsMissing = 0; for (auto &d : Installs) SoundsMissing += missingSounds(Sounds, d);
-            wchar_t mb[300];
-            if (SoundsMissing == 0) swprintf(mb, 300, L"Engine sounds installed: %d files.\n\nThey are used by the models that need them (for example rickp's cartoon Fokker).", before);
-            else swprintf(mb, 300, L"Engine sounds: %d files could not be installed. See the log below.", SoundsMissing);
-            if (!CliLog) MessageBoxW(hWnd, mb, L"Phoenix RC aio Installer", MB_OK | (SoundsMissing ? MB_ICONWARNING : MB_ICONINFORMATION));
+            countLaunchers();
+            std::wstring msg; wchar_t mb[300];
+            if (sounds) {
+                if (SoundsMissing == 0) swprintf(mb, 300, L"Engine sounds installed: %d files.\nThey are used by the models that need them (for example rickp's cartoon Fokker).\n\n", before);
+                else swprintf(mb, 300, L"Engine sounds: %d files could not be installed. See the log.\n\n", SoundsMissing);
+                msg += mb;
+            }
+            if (launcher) {
+                if (LauncherOld == 0) swprintf(mb, 300, L"Phoenix Launcher updated to 1.2 in %d Phoenix folder(s).\nThe old one is kept as PhoenixRC.exe.orig.", oldBefore);
+                else swprintf(mb, 300, L"Phoenix Launcher: %d folder(s) could not be updated. See the log.", LauncherOld);
+                msg += mb;
+            }
+            if (!CliLog) MessageBoxW(hWnd, msg.c_str(), L"Phoenix RC aio Installer", MB_OK | (SoundsMissing || LauncherOld ? MB_ICONWARNING : MB_ICONINFORMATION));
         }
     }
     if (!sel.empty()) {
@@ -775,6 +842,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             TVINSERTSTRUCTW ins = {}; ins.hParent = TVI_ROOT; ins.hInsertAfter = TVI_LAST; std::wstring l = soundsLabel();
             ins.item.mask = TVIF_TEXT | TVIF_PARAM; ins.item.pszText = (LPWSTR) l.c_str(); ins.item.lParam = 0;
             hSoundsItem = TreeView_InsertItem(hTree, &ins);
+            std::wstring l2 = launcherLabel(); ins.item.pszText = (LPWSTR) l2.c_str();
+            hLauncherItem = TreeView_InsertItem(hTree, &ins);
             for (auto &t : Root.kids) TreeView_Expand(hTree, t->h, TVE_EXPAND);
             SendMessageW(hTree, WM_SETREDRAW, TRUE, 0);
             addLog(L"Ready.");
@@ -786,6 +855,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (lp) { auto *s = (std::wstring *) lp; SetWindowTextW(hStatus, s->c_str()); delete s; }
         for (auto &t : Root.kids) relabel(*t, t->name);
         if (hSoundsItem) setLabel(hSoundsItem, soundsLabel());
+        if (hLauncherItem) setLabel(hLauncherItem, launcherLabel());
         SetWindowTextW(hClose, L"Close"); EnableWindow(hTree, TRUE);
         updateInfo();
         return 0;
@@ -805,9 +875,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND:
         if (LOWORD(wp) == 2 && !Busy) {
-            auto sel = selection(); bool snd = isChecked(hSoundsItem) && SoundsMissing > 0;
-            if (sel.empty() && !snd) return 0;
-            if (!sel.empty()) {
+            auto sel = selection(); bool snd = isChecked(hSoundsItem) && SoundsMissing > 0, lau = isChecked(hLauncherItem) && LauncherOld > 0;
+            if (sel.empty() && !snd && !lau) return 0;
+            if (!sel.empty() || lau) {
                 while (phoenixRunning())
                     if (MessageBoxW(h, L"Phoenix RC is running. Please close it first (it keeps its own list of installed items).", L"Phoenix RC aio Installer", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) return 0;
                 double disk = 0; for (auto &s : sel) disk += s.first->size * ratioFor(s.second);
@@ -816,7 +886,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                                 L"Phoenix RC aio Installer", MB_YESNO | MB_ICONWARNING) != IDYES) return 0;
             }
             Busy = true; Cancel = false; EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE); SetWindowTextW(hClose, L"Cancel");
-            std::thread(runInstall, sel, snd).detach();
+            std::thread(runInstall, sel, snd, lau).detach();
         } else if (LOWORD(wp) == 3) {
             if (Busy && hSoundsItem) { Cancel = true; addLog(L"Cancelling after the current packages ..."); }
             else DestroyWindow(h);
@@ -853,12 +923,13 @@ static int runCli(const wchar_t *logPath, const wchar_t *folder) {
         postLog(b);
     }
     postLog(soundsLabel());
+    postLog(launcherLabel());
     int rc = 0;
     if (folder && *folder) {
         std::string p; for (const wchar_t *q = folder; *q; q++) p += (char) *q;
         CatFolder *f = findPath(Root, p);
         if (!f) { postLog(L"folder not found: " + std::wstring(folder)); rc = 1; }
-        else { std::vector<std::pair<CatItem *, std::string>> sel; collectAll(*f, sel, p.substr(0, p.find('>'))); runInstall(sel, false); }
+        else { std::vector<std::pair<CatItem *, std::string>> sel; collectAll(*f, sel, p.substr(0, p.find('>'))); runInstall(sel, false, false); }
     }
     fclose(CliLog); return rc;
 }
@@ -866,7 +937,11 @@ static int runCli(const wchar_t *logPath, const wchar_t *folder) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     int argc = 0; wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; i++) {
-        if (!_wcsicmp(argv[i], L"/installsounds") && i + 1 < argc) return installSoundsElevated(argv[i + 1]);
+        if (!_wcsicmp(argv[i], L"/elevated") && i + 1 < argc) {
+            bool snd = false, lau = false;
+            for (int j = i + 2; j < argc; j++) { if (!_wcsicmp(argv[j], L"sounds")) snd = true; if (!_wcsicmp(argv[j], L"launcher")) lau = true; }
+            return installElevated(argv[i + 1], snd, lau);
+        }
         if (!_wcsicmp(argv[i], L"/server") && i + 1 < argc) {
             std::wstring s = argv[++i]; size_t c = s.find(L':');
             if (c != std::wstring::npos) { Port = (unsigned short) _wtoi(s.c_str() + c + 1); s.resize(c); }

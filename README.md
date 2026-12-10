@@ -39,6 +39,10 @@ Download the ZIP from the [Releases](../../releases) page.
 5. **Engine Sounds**: tick this entry to install the built-in engine sound collection
    (118 engines). Windows asks for administrator rights, because the sounds go into the Phoenix
    program folder. They are used by the models that need them.
+6. **Phoenix Launcher 1.2**: the newest original launcher (`PhoenixRC.exe`) of the developer is built
+   in as well. Many installations still run an older launcher from their CD or an older installer;
+   tick this entry to update it (administrator rights needed). The old file is kept as
+   `PhoenixRC.exe.orig`. Phoenix 4, where `PhoenixRC.exe` is the simulator itself, is left alone.
 
 Already installed items are not downloaded again. You can cancel at any time and continue later.
 
@@ -49,6 +53,8 @@ Already installed items are not downloaded again. You can cancel at any time and
   `Documents\PhoenixRC\Downloaded\installed.dat` – so Phoenix shows them as installed.
 - Engine sounds go into `resources\engines\...` and `resources\soundEffects\...` of every Phoenix
   installation found on the PC.
+- The launcher update replaces `PhoenixRC.exe` in Phoenix 5/6 installations with an older launcher
+  (the first original is kept as `PhoenixRC.exe.orig`; rename it back to undo).
 - **Existing files are never overwritten.** If a model or site folder already exists (installed
   by hand, or another variant using the same folder), that package is skipped. Skipped packages
   are remembered in `%LOCALAPPDATA%\Phoenix RC aio Installer\skipped.txt`.
@@ -89,5 +95,5 @@ repository.
 
 ## License
 
-MIT – see [LICENSE](LICENSE). The content installed from the download server and the built-in
-engine sounds belong to their authors.
+MIT – see [LICENSE](LICENSE). The content installed from the download server, the built-in
+engine sounds and the built-in original Phoenix launcher belong to their authors.

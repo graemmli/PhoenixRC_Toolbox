@@ -10,3 +10,4 @@ dist/
 # local German notes and build script (internal build machine)
 LIESMICH.md
 build.sh
+launcher.bin
