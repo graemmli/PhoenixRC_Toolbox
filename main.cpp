@@ -1542,6 +1542,14 @@ static void uninstallPhoenix(bool archive) {
         if (!zipFolder(settings, zip, "Settings/", n, err)) { postLog(L"Uninstall STOPPED, nothing removed: settings archive failed - " + err); ok = false; }
         else postLog(L"Settings archived: " + std::to_wstring(n) + L" files. To restore: unzip into Documents\\PhoenixRC after installing Phoenix again.");
     } else if (archive) postLog(L"No settings folder found - nothing to archive.");
+    std::wstring builder = knownFolder(CSIDL_PERSONAL) + L"\\PhoenixBuilder";   // the user's own Phoenix Builder work (schemes)
+    if (ok && archive && hasAnyFile(builder, 6)) {
+        SYSTEMTIME t; GetLocalTime(&t); wchar_t nm[100];
+        swprintf(nm, 100, L"\\PhoenixBuilder_%04d-%02d-%02d_%02d%02d.zip", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
+        std::wstring zip = knownFolder(CSIDL_DESKTOPDIRECTORY) + nm; int n = 0;
+        if (!zipFolder(builder, zip, "PhoenixBuilder/", n, err)) { postLog(L"Uninstall STOPPED, nothing removed: Phoenix Builder archive failed - " + err); ok = false; }
+        else postLog(L"Phoenix Builder files archived: " + std::to_wstring(n) + L" files in " + zip);
+    }
     if (ok) {
         postLog(L"Removing Phoenix (Windows asks for administrator rights) ...");
         wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring logf = std::wstring(tmp) + L"PhoenixToolbox_uninstall.log";
@@ -1561,7 +1569,12 @@ static void uninstallPhoenix(bool archive) {
             std::vector<std::wstring> userDirs = { S.phx, knownFolder(CSIDL_APPDATA) + L"\\PhoenixRC" };
             for (auto &d : dirs) { size_t c = d.find(L":\\"); if (c != std::wstring::npos) userDirs.push_back(knownFolder(CSIDL_LOCAL_APPDATA) + L"\\VirtualStore" + d.substr(c + 1)); }
             { size_t n = userDirs.size(); for (size_t i = 0; i < n; i++) userDirs.push_back(userDirs[i] + L"_backup"); }   // setup backups
+            userDirs.push_back(builder); userDirs.push_back(knownFolder(CSIDL_PERSONAL) + L"\\PhoenixTemp");   // left by the Phoenix setup
             for (auto &d : userDirs) if (exists(d)) { delTree(d); postLog(exists(d) ? L"Could not remove everything in " + d : L"Removed " + d); }
+            for (const wchar_t *f : { L"PhoenixLauncher.log", L"PhoenixManualInstaller.log" }) {
+                std::wstring p = knownFolder(CSIDL_PERSONAL) + L"\\" + f;
+                if (exists(p) && DeleteFileW(p.c_str())) postLog(L"Removed " + p);
+            }
             { std::vector<std::wstring> all = dirs; all.push_back(knownFolder(CSIDL_APPDATA) + L"\\PhoenixRC");
               for (int c : { CSIDL_PROGRAMS, CSIDL_DESKTOPDIRECTORY }) removeShortcuts(knownFolder(c), all, 2, L); }
             removeUninstallEntries(HKEY_CURRENT_USER, false, dirs, L);
@@ -1898,10 +1911,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             std::wstring list; for (auto &d : Installs) list += L"Phoenix " + w1252(readVer(d)) + L":  " + d + L"\n";
             for (auto &d : OldInstalls) list += L"Phoenix 3/4:  " + d + L"\n";
             TASKDIALOG_BUTTON btns[] = {
-                { 101, L"Remove Phoenix, archive my settings\nTransmitter profiles, options and logbook (Documents\\PhoenixRC\\Settings) are saved as a zip on the desktop first." },
+                { 101, L"Remove Phoenix, archive my settings\nTransmitter profiles, options and logbook (Documents\\PhoenixRC\\Settings) and your Phoenix Builder files are saved as zips on the desktop first." },
                 { 102, L"Remove everything\nNo archive. Program, settings and all downloaded models, schemes and sites are deleted." },
             };
-            std::wstring content = list + L"\nRemoved: the program folder(s), the separate Phoenix Builder, Documents\\PhoenixRC (settings and all downloads), "
+            std::wstring content = list + L"\nRemoved: the program folder(s), the separate Phoenix Builder, Documents\\PhoenixRC (settings and all downloads), Documents\\PhoenixBuilder and PhoenixTemp, "
                                           L"start menu entries and shortcuts, and the uninstall entries in Windows.";
             TASKDIALOGCONFIG tc = { sizeof tc }; tc.hwndParent = h; tc.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION;
             tc.dwCommonButtons = TDCBF_CANCEL_BUTTON; tc.pszWindowTitle = L"Phoenix RC Toolbox - uninstall Phoenix"; tc.pszMainIcon = TD_WARNING_ICON;
