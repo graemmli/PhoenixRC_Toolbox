@@ -549,8 +549,10 @@ struct Net {
 };
 
 // ================================================================ GUI state
-enum { WM_LOG = WM_APP + 1, WM_CATALOG, WM_PROGRESS, WM_FINISHED, WM_CHECKCHANGED };
-static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose;
+enum { WM_LOG = WM_APP + 1, WM_CATALOG, WM_PROGRESS, WM_FINISHED, WM_CHECKCHANGED, WM_RESCANNED };
+static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hGetPhoenix;
+static const wchar_t *PHOENIX_URL = L"https://www.flugsimulatoren.ch";
+static bool CatalogOk = false;
 static HFONT hFont;
 static CatFolder Root;
 static std::atomic<bool> Busy{ false }, Cancel{ false };
@@ -994,6 +996,61 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
 }
 
 // ================================================================ window
+// The tree shows one stage at a time:
+//   no Phoenix found       -> only a hint + button "Download Phoenix RC"
+//   Phoenix 3/4 or < 5.5.l -> only the updaters (3/4 -> 5.0.r, 5.x -> 5.5.l, optional 6.0.i)
+//   all Phoenix >= 5.5.l   -> downloads, engine sounds, launcher (+ optional 6.0.i)
+static void clearHandles(CatFolder &f) { f.h = nullptr; for (auto &k : f.kids) clearHandles(*k); }
+static HTREEITEM addPlain(const std::wstring &text) {   // line without checkbox
+    TVINSERTSTRUCTW ins = {}; ins.hParent = TVI_ROOT; ins.hInsertAfter = TVI_LAST;
+    ins.item.mask = TVIF_TEXT | TVIF_STATE; ins.item.pszText = (LPWSTR) text.c_str();
+    ins.item.stateMask = TVIS_STATEIMAGEMASK; ins.item.state = INDEXTOSTATEIMAGEMASK(0);
+    HTREEITEM h = TreeView_InsertItem(hTree, &ins);
+    TVITEMW tv = {}; tv.mask = TVIF_STATE; tv.hItem = h; tv.stateMask = TVIS_STATEIMAGEMASK; tv.state = INDEXTOSTATEIMAGEMASK(0); TreeView_SetItem(hTree, &tv);
+    return h;
+}
+static HTREEITEM addCheck(const std::wstring &text, bool on) {
+    TVINSERTSTRUCTW ins = {}; ins.hParent = TVI_ROOT; ins.hInsertAfter = TVI_LAST;
+    ins.item.mask = TVIF_TEXT | TVIF_PARAM; ins.item.pszText = (LPWSTR) text.c_str(); ins.item.lParam = 0;
+    HTREEITEM h = TreeView_InsertItem(hTree, &ins);
+    if (on) TreeView_SetCheckState(hTree, h, TRUE);
+    return h;
+}
+static void buildTree() {
+    InCheck = true;
+    SendMessageW(hTree, WM_SETREDRAW, FALSE, 0);
+    TreeView_DeleteAllItems(hTree);
+    for (auto &t : Root.kids) clearHandles(*t);
+    hSoundsItem = hLauncherItem = hAnyItem = hStepItem[0] = hStepItem[1] = nullptr;
+    bool none = Installs.empty() && OldInstalls.empty();
+    ShowWindow(hGetPhoenix, none ? SW_SHOW : SW_HIDE);
+    if (none) {
+        addPlain(L"No Phoenix RC installation was found on this PC.");
+        addPlain(L"Install Phoenix RC first: press \"Download Phoenix RC\" below (www.flugsimulatoren.ch).");
+        addPlain(L"Then come back here - this installer looks for Phoenix again and offers the updates and downloads.");
+    } else if (belowMin()) {
+        for (auto &d : OldInstalls) addPlain(L"Phoenix 3/4 found: " + d);
+        for (auto &d : Installs) { std::string v = readVer(d); addPlain(L"Phoenix " + (v.empty() ? std::wstring(L"?") : w1252(v)) + L" found: " + d); }
+        if (!OldInstalls.empty()) hAnyItem = addCheck(anyLabel(), true);
+        if (stepCount(0) || !OldInstalls.empty()) hStepItem[0] = addCheck(stepLabel(0), true);
+        if (stepCount(1) || hStepItem[0]) hStepItem[1] = addCheck(stepLabel(1), false);
+        addPlain(L"Models, schemes, sites, engine sounds and the launcher are offered as soon as Phoenix is at least 5.5.l.");
+    } else {
+        for (auto &d : Installs) addPlain(L"Phoenix " + w1252(readVer(d)) + L" found: " + d);
+        if (stepCount(1)) hStepItem[1] = addCheck(stepLabel(1), false);
+        if (CatalogOk) for (auto &t : Root.kids) addTree(*t, TVI_ROOT, t->name);
+        hSoundsItem = addCheck(soundsLabel(), false);
+        hLauncherItem = addCheck(launcherLabel(), false);
+        for (auto &t : Root.kids) if (t->h) TreeView_Expand(hTree, t->h, TVE_EXPAND);
+    }
+    SendMessageW(hTree, WM_SETREDRAW, TRUE, 0); InvalidateRect(hTree, nullptr, TRUE);
+    InCheck = false;
+}
+static void rescan() {   // after the user installed Phoenix (window activated again)
+    auto inst = findInstalls(); auto old = findInstalls(true);
+    PostMessageW(hWnd, WM_RESCANNED, 0, (LPARAM) new std::pair<std::vector<std::wstring>, std::vector<std::wstring>>(inst, old));
+}
+
 static void layout() {
     RECT rc; GetClientRect(hWnd, &rc); int W = rc.right, H = rc.bottom, m = 10;
     UINT dpi = GetDpiForWindow(hWnd); auto D = [&](int v) { return MulDiv(v, dpi, 96); };
@@ -1008,6 +1065,7 @@ static void layout() {
     MoveWindow(hStatus, m, y, W - 2 * m, sh, TRUE); y += sh + m / 2;
     MoveWindow(hLog, m, y, W - 2 * m, lh, TRUE);
     MoveWindow(hInstall, W - 2 * m - 2 * bw, H - m - bh, bw, bh, TRUE);
+    MoveWindow(hGetPhoenix, m, H - m - bh, bw + D(60), bh, TRUE);
     MoveWindow(hClose, W - m - bw, H - m - bh, bw, bh, TRUE);
 }
 
@@ -1025,7 +1083,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(hLog, EM_SETLIMITTEXT, 0x7FFFFFFE, 0);   // default limit is only ~30000 characters
         hInstall = CreateWindowExW(0, L"BUTTON", L"Install selected", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON | WS_DISABLED, 0, 0, 0, 0, h, (HMENU) 2, nullptr, nullptr);
         hClose = CreateWindowExW(0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 3, nullptr, nullptr);
-        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
+        hGetPhoenix = CreateWindowExW(0, L"BUTTON", L"Download Phoenix RC", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 4, nullptr, nullptr);
+        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hGetPhoenix }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
         layout();
         addLog(L"Phoenix RC aio Installer " PROGRAM_VERSION_W);
         addLog(L"Installs into " + S.phx);
@@ -1040,49 +1099,34 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LOG: { auto *s = (std::wstring *) lp; addLog(*s); delete s; return 0; }
     case WM_PROGRESS: { auto *s = (std::wstring *) lp; SendMessageW(hProg, PBM_SETPOS, wp, 0); SetWindowTextW(hStatus, s->c_str()); delete s; return 0; }
     case WM_CATALOG:
-        Busy = false;
-        if (wp) {
-            SendMessageW(hTree, WM_SETREDRAW, FALSE, 0);
-            for (auto &t : Root.kids) addTree(*t, TVI_ROOT, t->name);
-            TVINSERTSTRUCTW ins = {}; ins.hParent = TVI_ROOT; ins.hInsertAfter = TVI_LAST; std::wstring l = soundsLabel();
-            ins.item.mask = TVIF_TEXT | TVIF_PARAM; ins.item.pszText = (LPWSTR) l.c_str(); ins.item.lParam = 0;
-            hSoundsItem = TreeView_InsertItem(hTree, &ins);
-            std::wstring l2 = launcherLabel(); ins.item.pszText = (LPWSTR) l2.c_str();
-            hLauncherItem = TreeView_InsertItem(hTree, &ins);
-            if (!OldInstalls.empty()) { std::wstring l3 = anyLabel(); ins.item.pszText = (LPWSTR) l3.c_str(); hAnyItem = TreeView_InsertItem(hTree, &ins); TreeView_SetCheckState(hTree, hAnyItem, TRUE); }
-            for (int i = 0; i < 2; i++)
-                if (stepCount(i) || (i == 0 && !OldInstalls.empty())) {
-                    std::wstring l4 = stepLabel(i); ins.item.pszText = (LPWSTR) l4.c_str(); ins.hInsertAfter = i == 0 ? TVI_FIRST : hStepItem[0] ? hStepItem[0] : TVI_FIRST;
-                    hStepItem[i] = TreeView_InsertItem(hTree, &ins);
-                    if (i == 0) TreeView_SetCheckState(hTree, hStepItem[i], TRUE);
-                }
-            if (hAnyItem) {   // the 3/4 upgrade belongs on top, before 5.5.l
-                TreeView_DeleteItem(hTree, hAnyItem); std::wstring l3 = anyLabel(); ins.item.pszText = (LPWSTR) l3.c_str(); ins.hInsertAfter = TVI_FIRST;
-                hAnyItem = TreeView_InsertItem(hTree, &ins); TreeView_SetCheckState(hTree, hAnyItem, TRUE);
-            }
-            if (Installs.empty() && OldInstalls.empty()) addLog(L"No Phoenix installation found: models, schemes and sites can only be installed after Phoenix (at least 5.5.l) is installed.");
-            else if (belowMin()) addLog(L"Phoenix is older than 5.5.l: models, schemes and sites can only be installed together with (or after) the update to 5.5.l.");
-            for (auto &t : Root.kids) TreeView_Expand(hTree, t->h, TVE_EXPAND);
-            SendMessageW(hTree, WM_SETREDRAW, TRUE, 0);
-            addLog(L"Ready.");
-        } else SetWindowTextW(hStatus, L"No catalog - close the program and try again later.");
+        Busy = false; CatalogOk = wp != 0;
+        buildTree();
+        if (Installs.empty() && OldInstalls.empty()) addLog(L"No Phoenix RC installation found. Install Phoenix first (button \"Download Phoenix RC\"), then come back here.");
+        else if (belowMin()) addLog(L"Phoenix is older than 5.5.l: first update it (ticked above). The downloads are offered after that.");
+        if (CatalogOk) addLog(L"Ready."); else SetWindowTextW(hStatus, L"No catalog - close the program and try again later.");
         updateInfo();
+        return 0;
+    case WM_RESCANNED: {
+        auto *r = (std::pair<std::vector<std::wstring>, std::vector<std::wstring>> *) lp;
+        bool changed = r->first != Installs || r->second != OldInstalls;
+        Installs = r->first; OldInstalls = r->second; delete r; Busy = false;
+        if (changed) {
+            SoundsMissing = 0; for (auto &d : Installs) SoundsMissing += missingSounds(Sounds, d);
+            countLaunchers();
+            for (auto &d : Installs) addLog(L"Phoenix " + w1252(readVer(d)) + L" found: " + d);
+            for (auto &d : OldInstalls) addLog(L"Phoenix 3/4 found: " + d);
+            buildTree();
+        }
+        updateInfo();
+        return 0;
+    }
+    case WM_ACTIVATEAPP:
+        if (wp && !Busy && hSoundsItem == nullptr && Installs.empty() && OldInstalls.empty() && IsWindowVisible(hGetPhoenix)) { Busy = true; std::thread(rescan).detach(); }
         return 0;
     case WM_FINISHED:
         Busy = false; Cancel = false;
         if (lp) { auto *s = (std::wstring *) lp; SetWindowTextW(hStatus, s->c_str()); delete s; }
-        for (auto &t : Root.kids) relabel(*t, t->name);
-        if (hSoundsItem) setLabel(hSoundsItem, soundsLabel());
-        if (hLauncherItem) setLabel(hLauncherItem, launcherLabel());
-        if (hAnyItem && OldInstalls.empty()) { TreeView_DeleteItem(hTree, hAnyItem); hAnyItem = nullptr; }
-        for (int i = 0; i < 2; i++) if (hStepItem[i]) {
-            if (stepCount(i) || (i == 0 && !OldInstalls.empty())) setLabel(hStepItem[i], stepLabel(i));
-            else { TreeView_DeleteItem(hTree, hStepItem[i]); hStepItem[i] = nullptr; }
-        }
-        if (!hStepItem[1] && stepCount(1)) {   // reached 5.5.l in this run: now 6.0.i can be chosen
-            TVINSERTSTRUCTW ins = {}; ins.hParent = TVI_ROOT; ins.hInsertAfter = TVI_FIRST; std::wstring l = stepLabel(1);
-            ins.item.mask = TVIF_TEXT | TVIF_PARAM; ins.item.pszText = (LPWSTR) l.c_str(); hStepItem[1] = TreeView_InsertItem(hTree, &ins);
-        }
+        buildTree();
         SetWindowTextW(hClose, L"Close"); EnableWindow(hTree, TRUE);
         updateInfo();
         return 0;
@@ -1127,13 +1171,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             Busy = true; Cancel = false; EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE); SetWindowTextW(hClose, L"Cancel");
             std::thread(runInstall, sel, snd, lau, any, true, steps).detach();
+        } else if (LOWORD(wp) == 4) {
+            ShellExecuteW(h, L"open", PHOENIX_URL, nullptr, nullptr, SW_SHOWNORMAL);
+            addLog(L"Opened " + std::wstring(PHOENIX_URL) + L" - install Phoenix RC, then come back to this window.");
         } else if (LOWORD(wp) == 3) {
-            if (Busy && hSoundsItem) { Cancel = true; addLog(L"Cancelling after the current packages ..."); }
+            if (Busy && hStatus && GetWindowTextLengthW(hClose) == 6) { Cancel = true; addLog(L"Cancelling after the current packages ..."); }
             else DestroyWindow(h);
         }
         return 0;
     case WM_CLOSE:
-        if (Busy && hSoundsItem) { if (MessageBoxW(h, L"Installation is running. Cancel it?", L"Phoenix RC aio Installer", MB_YESNO) == IDYES) Cancel = true; return 0; }
+        if (Busy && GetWindowTextLengthW(hClose) == 6) { if (MessageBoxW(h, L"Installation is running. Cancel it?", L"Phoenix RC aio Installer", MB_YESNO) == IDYES) Cancel = true; return 0; }
         DestroyWindow(h); return 0;
     case WM_DESTROY: PostQuitMessage(0); return 0;
     }
