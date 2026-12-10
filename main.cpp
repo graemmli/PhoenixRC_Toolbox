@@ -25,6 +25,7 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <dwmapi.h>
 #include <tlhelp32.h>
 #include <zlib.h>
 #include <bcrypt.h>
@@ -1847,8 +1848,23 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1)); wc.hIconSm = wc.hIcon;
     RegisterClassExW(&wc);
     HWND w = CreateWindowExW(0, wc.lpszClassName, L"Phoenix RC aio Installer v" PROGRAM_VERSION_W L" - by cpt sunday flyer - many thanks to www.rcgroups.com", WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 800, nullptr, nullptr, inst, nullptr);
-    UINT dpi = GetDpiForWindow(w); SetWindowPos(w, nullptr, 0, 0, MulDiv(1000, dpi, 96), MulDiv(800, dpi, 96), SWP_NOMOVE | SWP_NOZORDER);
-    ShowWindow(w, show); UpdateWindow(w);
+    {   // always top left of the screen's work area: the visible frame 10 px from the edges; 1200 x 800 (at 100 %), never bigger than the screen
+        UINT dpi = GetDpiForWindow(w); int gap = MulDiv(10, dpi, 96);
+        RECT wa; SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        int cw = MulDiv(1200, dpi, 96), ch = MulDiv(800, dpi, 96);
+        if (cw > wa.right - wa.left - 2 * gap) cw = wa.right - wa.left - 2 * gap;
+        if (ch > wa.bottom - wa.top - 2 * gap) ch = wa.bottom - wa.top - 2 * gap;
+        SetWindowPos(w, nullptr, wa.left + gap, wa.top + gap, cw, ch, SWP_NOZORDER);
+        if (show == SW_SHOWMAXIMIZED || show == SW_MAXIMIZE) show = SW_SHOWNORMAL;
+        ShowWindow(w, show);
+        // Windows 10/11 draw an invisible resize border around the window (known only once it is shown): shift by it so the visible edge is at 10 px
+        RECT wr, vis; GetWindowRect(w, &wr);
+        if (SUCCEEDED(DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &vis, sizeof vis))) {
+            int l = vis.left - wr.left, t = vis.top - wr.top, r = wr.right - vis.right, b = wr.bottom - vis.bottom;
+            if (l || t || r || b) SetWindowPos(w, nullptr, wa.left + gap - l, wa.top + gap - t, cw + l + r, ch + t + b, SWP_NOZORDER);
+        }
+    }
+    UpdateWindow(w);
     MSG m; while (GetMessageW(&m, nullptr, 0, 0)) { if (!IsDialogMessageW(w, &m)) { TranslateMessage(&m); DispatchMessageW(&m); } }
     return 0;
 }
