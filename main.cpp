@@ -197,12 +197,21 @@ static bool ScanOld = false;
 static bool emuActive(const std::wstring &d) {
     return exists(d + L"\\updates.exe") && exists(d + L"\\phnxdll.dll") && exists(d + L"\\PhoenixRC.exe") && !exists(d + L"\\Simulator.exe");
 }
+// any file in dir or in its subfolders down to depth (v3 keeps its sounds only in soundEffects\planes, \helicopters, ...)
+static bool hasAnyFile(const std::wstring &dir, int depth) {
+    WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd); bool any = false;
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) any = true;
+        else if (depth > 0 && fd.cFileName[0] != L'.' && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) any = hasAnyFile(dir + L"\\" + fd.cFileName, depth - 1);
+    } while (!any && FindNextFileW(h, &fd));
+    FindClose(h);
+    return any;
+}
 static bool isPhoenixDir(const std::wstring &d) {
     if (ScanOld) {   // a 5.x uninstall leaves the old 3/4 files behind but removes resources\soundEffects (5.x overwrote it) -> not a usable Phoenix
         if (!exists(d + L"\\PhoenixRC.exe") || exists(d + L"\\Simulator.exe") || exists(d + L"\\PhoenixRC.ver")) return false;
-        WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((d + L"\\resources\\soundEffects\\*.*").c_str(), &fd); bool any = false;
-        if (h != INVALID_HANDLE_VALUE) { do if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) any = true; while (!any && FindNextFileW(h, &fd)); FindClose(h); }
-        return any;
+        return hasAnyFile(d + L"\\resources\\soundEffects", 2);
     }
     return (exists(d + L"\\Simulator.exe") && exists(d + L"\\PhoenixRC.exe")) || (exists(d + L"\\PhoenixRC.ver") && emuActive(d));
 }
