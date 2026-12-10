@@ -549,7 +549,7 @@ struct Net {
 };
 
 // ================================================================ GUI state
-enum { WM_LOG = WM_APP + 1, WM_CATALOG, WM_PROGRESS, WM_FINISHED, WM_CHECKCHANGED, WM_RESCANNED };
+enum { WM_LOG = WM_APP + 1, WM_CATALOG, WM_PROGRESS, WM_FINISHED, WM_CHECKCHANGED, WM_RESCANNED, WM_ASK60 };
 static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hGetPhoenix, hNoPhoenix, hThanks;
 static const wchar_t *THANKS_URL = L"https://www.rcgroups.com/simulators-172/";
 static const wchar_t *PHOENIX_URL = L"https://www.flugsimulatoren.ch";
@@ -1126,7 +1126,23 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         else if (belowMin()) addLog(L"Phoenix is older than 5.5.l: first update it (ticked above). The downloads are offered after that.");
         if (CatalogOk) addLog(L"Ready."); else SetWindowTextW(hStatus, L"No catalog - close the program and try again later.");
         updateInfo();
+        if (hStepItem[1] && !belowMin()) PostMessageW(h, WM_ASK60, 0, 0);   // Phoenix 5.5.l: offer 6.0.i right at the start
         return 0;
+    case WM_ASK60: {
+        if (Busy || !hStepItem[1]) return 0;
+        std::wstring list; for (auto &d : Installs) { std::string v = readVer(d); if (needsStep(v, 1)) list += L"   Phoenix " + w1252(v) + L":  " + d + L"\n"; }
+        int r = MessageBoxW(h, (L"Phoenix 5.5.l was found:\n\n" + list +
+                                L"\nDo you want to update it to Phoenix 6.0.i now? (download " + fmtBytes(STEPS[1].size) + L")\n\n"
+                                L"Note: 5.5.l and 6.0.i cannot fly together online. You can also do this later - "
+                                L"\"Update Phoenix 5.5.l to 6.0.i\" stays at the top of the list.").c_str(),
+                            L"Phoenix RC aio Installer - update to 6.0.i?", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+        if (r == IDYES) {
+            TreeView_SetCheckState(hTree, hStepItem[1], TRUE); updateInfo();
+            addLog(L"Update to 6.0.i chosen.");
+            PostMessageW(h, WM_COMMAND, 2, 0);   // same as pressing "Install selected" (only the update is ticked)
+        } else addLog(L"Update to 6.0.i not chosen - you can tick it later at the top of the list.");
+        return 0;
+    }
     case WM_RESCANNED: {
         auto *r = (std::pair<std::vector<std::wstring>, std::vector<std::wstring>> *) lp;
         bool changed = r->first != Installs || r->second != OldInstalls;
