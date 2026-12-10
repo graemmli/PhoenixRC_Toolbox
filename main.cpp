@@ -1516,6 +1516,27 @@ static void layout() {
     MoveWindow(hClose, W - m - bw, H - m - bh, bw, bh, TRUE);
 }
 
+// "www.rcgroups.com" at the end of the window title opens the RCGroups simulator forum (a title bar cannot show a coloured link,
+// so only the click and the hand cursor). The text position is worked out from the caption font; a little slack on both sides.
+static const wchar_t *TITLE_LINK = L"www.rcgroups.com", *TITLE_URL = L"https://www.rcgroups.com/simulators-172/";
+static bool overTitleLink(HWND h, LPARAM lp) {
+    POINT p = { (short) LOWORD(lp), (short) HIWORD(lp) };
+    RECT wr; GetWindowRect(h, &wr);
+    UINT dpi = GetDpiForWindow(h);
+    TITLEBARINFOEX ti = { sizeof ti }; SendMessageW(h, WM_GETTITLEBARINFOEX, 0, (LPARAM) &ti);
+    if (p.y < ti.rcTitleBar.top || p.y > ti.rcTitleBar.bottom) return false;
+    NONCLIENTMETRICSW nm = { sizeof nm }; SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof nm, &nm, 0, dpi);
+    wchar_t title[300]; GetWindowTextW(h, title, 300);
+    std::wstring t = title; size_t at = t.rfind(TITLE_LINK); if (at == std::wstring::npos) return false;
+    HDC dc = GetDC(nullptr); HFONT f = CreateFontIndirectW(&nm.lfCaptionFont); HGDIOBJ of = SelectObject(dc, f);
+    SIZE pre = {}, lnk = {}; GetTextExtentPoint32W(dc, t.c_str(), (int) at, &pre); GetTextExtentPoint32W(dc, TITLE_LINK, (int) wcslen(TITLE_LINK), &lnk);
+    SelectObject(dc, of); DeleteObject(f); ReleaseDC(nullptr, dc);
+    int frame = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+    int textX = wr.left + frame + MulDiv(4, dpi, 96) + GetSystemMetricsForDpi(SM_CXSMICON, dpi) + MulDiv(5, dpi, 96);
+    int slack = MulDiv(12, dpi, 96);
+    return p.x >= textX + pre.cx - slack && p.x <= textX + pre.cx + lnk.cx + slack;
+}
+
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
@@ -1600,6 +1621,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         updateInfo();
         return 0;
     }
+    case WM_SETCURSOR:
+        if (LOWORD(lp) == HTCAPTION) { DWORD pos = GetMessagePos(); if (overTitleLink(h, (LPARAM) pos)) { SetCursor(LoadCursor(nullptr, IDC_HAND)); return TRUE; } }
+        break;
+    case WM_NCLBUTTONDOWN: case WM_NCLBUTTONDBLCLK:
+        if (wp == HTCAPTION && overTitleLink(h, lp)) {
+            if (msg == WM_NCLBUTTONDOWN) ShellExecuteW(h, L"open", TITLE_URL, nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        }
+        break;
     case WM_ACTIVATEAPP:
         if (wp && !Busy && hSoundsItem == nullptr && Installs.empty() && OldInstalls.empty() && IsWindowVisible(hSetupBtn[0])) { Busy = true; std::thread(rescan).detach(); }
         return 0;
