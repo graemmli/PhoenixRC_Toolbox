@@ -11,3 +11,6 @@ dist/
 LIESMICH.md
 build.sh
 launcher.bin
+
+# PhoenixEmu (built into the exe, not part of the repo)
+emu/

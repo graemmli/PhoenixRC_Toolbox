@@ -1435,7 +1435,21 @@ static void openPatcher(bool start) {
 }
 
 // ================================================================ worker: PhoenixEmu on/off
-static const wchar_t *EMU_HOST = L"www.flugsimulatoren.ch", *EMU_PATH = L"/Files/PhoenixEmu.zip", *EMU_LINK = L"Phoenix RC (Emu).lnk";
+static const wchar_t *EMU_LINK = L"Phoenix RC (Emu).lnk";
+// the Emu files are built in (resources EMU_LAUNCHER, EMU_DLL); written to EmuDir for the elevated part
+static bool emuExtract(std::wstring &err) {
+    delTree(EmuDir); makeDirs(EmuDir);
+    for (auto r : { std::make_pair(L"EMU_LAUNCHER", L"launcher.exe"), std::make_pair(L"EMU_DLL", L"phnxdll.dll") }) {
+        HRSRC h = FindResourceW(nullptr, r.first, MAKEINTRESOURCEW(10)); HGLOBAL g = h ? LoadResource(nullptr, h) : nullptr;
+        const void *d = g ? LockResource(g) : nullptr; DWORD n = h ? SizeofResource(nullptr, h) : 0;
+        std::wstring p = EmuDir + L"\\" + r.second; HANDLE f;
+        if (!d || !n || (f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)) == INVALID_HANDLE_VALUE) { err = L"cannot write " + p; return false; }
+        DWORD w = 0; BOOL ok = WriteFile(f, d, n, &w, nullptr) && w == n; CloseHandle(f);
+        if (!ok) { err = L"cannot write " + p + L" (blocked by a virus scanner?)"; return false; }
+    }
+    if (!exists(EmuDir + L"\\launcher.exe") || !exists(EmuDir + L"\\phnxdll.dll")) { err = L"the Emu files were removed right away (virus scanner?)"; return false; }
+    return true;
+}
 static void emuShortcuts(const std::wstring &dir, bool make) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     std::wstring lau = dir + L"\\launcher.exe";
@@ -1467,16 +1481,8 @@ static void emuShortcuts(const std::wstring &dir, bool make) {
 static void emuWorker(std::wstring dir, bool on, bool shortcut, bool test) {
     std::wstring err, src; bool ok = true;
     if (on) {
-        delTree(EmuDir); makeDirs(EmuDir);
-        std::wstring zip = EmuDir + L"\\PhoenixEmu.zip";
-        postLog(L"Emu: downloading https://" + std::wstring(EMU_HOST) + EMU_PATH + L" ...");
-        if (!httpGet(EMU_HOST, EMU_PATH, zip, L"Downloading the Emu", err) || !unzipAll(zip, EmuDir, err)) { postLog(L"Emu NOT enabled: " + err); ok = false; }
-        else {
-            std::wstring l = findFile(EmuDir, L"launcher", L".exe", 2);
-            src = l.empty() ? l : l.substr(0, l.find_last_of(L'\\'));
-            if (src.empty() || !exists(src + L"\\phnxdll.dll")) { postLog(L"Emu NOT enabled: launcher.exe / phnxdll.dll missing in the download"); ok = false; }
-            else if (test) { postLog(L"Test mode: Emu files ready in " + src); delTree(EmuDir); return; }
-        }
+        if (!emuExtract(err)) { postLog(L"Emu NOT enabled: " + err); ok = false; }
+        else { src = EmuDir; if (test) { postLog(L"Test mode: Emu files ready in " + src); delTree(EmuDir); return; } }
     }
     if (ok) {
         wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring logf = std::wstring(tmp) + L"PhoenixAioInstaller_emu.log";
@@ -1833,7 +1839,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 labels.push_back(L"Phoenix " + w1252(readVer(Installs[i])) + L":  " + Installs[i] + (emuActive(Installs[i]) ? L"   -   Emu ACTIVE" : L"   -   Emu off"));
             for (size_t i = 0; i < labels.size(); i++) radios.push_back({ (int) (1000 + i), labels[i].c_str() });
             TASKDIALOG_BUTTON btns[] = {
-                { 201, L"Enable Emu\nUse any joystick or USB transmitter instead of the Phoenix interface cable. Downloads the Emu from flugsimulatoren.ch; "
+                { 201, L"Enable Emu\nUse any joystick or USB transmitter instead of the Phoenix interface cable. "
                        L"Simulator.exe becomes PhoenixRC.exe, the original PhoenixRC.exe becomes updates.exe." },
                 { 202, L"Disable Emu\nBack to the original files (for the Phoenix interface cable, and before installing Phoenix updates)." },
             };
