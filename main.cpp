@@ -706,7 +706,7 @@ struct Net {
 
 // ================================================================ GUI state
 enum { WM_LOG = WM_APP + 1, WM_CATALOG, WM_PROGRESS, WM_FINISHED, WM_CHECKCHANGED, WM_RESCANNED, WM_ASK60, WM_BUSYBAR };
-static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hSetupBtn[2], hUninstall, hNoPhoenix, hThanks;
+static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hSetupBtn[2], hUninstall, hBugfix, hNoPhoenix, hThanks;
 static const wchar_t *THANKS_URL = L"https://www.rcgroups.com/simulators-172/";
 static const wchar_t *PHOENIX_URL = L"https://www.flugsimulatoren.ch";
 // complete Phoenix installers (original 5.5.k ISO with the updates applied), offered when no Phoenix is installed
@@ -722,8 +722,7 @@ static CatFolder Root;
 static std::atomic<bool> Busy{ false }, Cancel{ false };
 static std::string Host = DEFAULT_HOST; static unsigned short Port = DEFAULT_PORT;
 static Pkg Sounds; static bool SoundsOk = false; static std::vector<std::wstring> Installs; static int SoundsMissing = 0;
-static HTREEITEM hSoundsItem = nullptr, hLauncherItem = nullptr, hPatcherItem = nullptr;
-static std::atomic<bool> RunPatcher{false};
+static HTREEITEM hSoundsItem = nullptr, hLauncherItem = nullptr;
 static std::wstring PatchDir;   // %LOCALAPPDATA%\Phoenix RC aio Installer\BugfixPatcher
 static int LauncherOld = 0, LauncherCurrent = 0;
 static std::vector<std::wstring> OldInstalls; static HTREEITEM hAnyItem = nullptr;
@@ -837,10 +836,10 @@ static void updateInfo() {
     swprintf(b, 600, L"Target: %ls      Free: %ls\r\nSelected: %d packages, download %ls, about %ls on disk%ls%ls",
              S.phx.c_str(), fmtBytes(fr).c_str(), (int) sel.size(), fmtBytes(dl).c_str(), fmtBytes((unsigned long long) disk).c_str(),
              isChecked(hSoundsItem) && SoundsMissing ? (isChecked(hLauncherItem) && LauncherOld ? L"  + engine sounds + launcher" : L"  + engine sounds") :
-             isChecked(hLauncherItem) && LauncherOld ? L"  + launcher" : isChecked(hAnyItem) ? L"  + upgrade to 5.0.r" : isChecked(hPatcherItem) ? L"  + BugfixPatcher" : L"",
+             isChecked(hLauncherItem) && LauncherOld ? L"  + launcher" : isChecked(hAnyItem) ? L"  + upgrade to 5.0.r" : L"",
              disk > (double) fr ? L"   - NOT ENOUGH FREE SPACE" : L"");
     SetWindowTextW(hInfo, b);
-    EnableWindow(hInstall, !Busy && (!sel.empty() || (isChecked(hSoundsItem) && SoundsMissing) || (isChecked(hLauncherItem) && LauncherOld) || isChecked(hAnyItem) || isChecked(hPatcherItem)
+    EnableWindow(hInstall, !Busy && (!sel.empty() || (isChecked(hSoundsItem) && SoundsMissing) || (isChecked(hLauncherItem) && LauncherOld) || isChecked(hAnyItem)
                                      || isChecked(hStepItem[0]) || isChecked(hStepItem[1])));
 }
 static void checkChildren(HTREEITEM h, bool on) {
@@ -1042,7 +1041,6 @@ static void runElevated(bool sounds, bool launcher, const bool *steps) {
     if (!CliLog) MessageBoxW(hWnd, msg.c_str(), L"Phoenix RC aio Installer", MB_OK | (SoundsMissing || LauncherOld || (st && belowMin()) ? MB_ICONWARNING : MB_ICONINFORMATION));
 }
 
-static bool runPatcher(bool start);
 static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool sounds, bool launcher, bool any, bool runAny, const bool *stepsIn) {
     int ok = 0, skipped = 0, failed = 0; bool stop = false;
     bool steps[2] = { stepsIn[0], stepsIn[1] };
@@ -1194,11 +1192,6 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
             for (auto &d : OldInstalls) postLog(L"  Phoenix 3/4: " + d);
             if (failed >= 0) failed++;
         } else fetch(sel);
-    }
-    if (RunPatcher.exchange(false) && !Cancel && !stop) {
-        bool fits = false; for (auto &d : findInstalls()) { std::string v = readVer(d); if (v == "5.5.l" || v == "6.0.i") fits = true; }
-        if (!fits) postLog(L"BugfixPatcher not started: it needs Phoenix 5.5.l or 6.0.i.");
-        else if (runPatcher(!CliLog) && failed < 0) failed = 0;
     }
     wchar_t b[300];
     if (failed < 0) swprintf(b, 300, L"Nothing installed.");
@@ -1366,40 +1359,29 @@ static std::wstring findFile(const std::wstring &dir, const std::wstring &prefix
     } while (hit.empty() && FindNextFileW(h, &fd));
     FindClose(h); return hit;
 }
-static bool runPatcher(bool start) {
-    static const wchar_t *FALLBACK = L"https://github.com/graemmli/PhoenixRC_BugFixPatcher/releases/download/v1.0/Phoenix_RC_BugfixPatcher_1.0.zip";
+// The patcher window itself is the BugfixPatcher's own code (../PhoenixD3D9Fix/patcher.c, built in with -DPATCHER_EMBED); it runs in an
+// elevated instance of this program (/bugfix <dll>). The fix DLL is not built in: it comes from the BugfixPatcher release on GitHub.
+static const wchar_t *PATCHER_ZIP_HOST = L"github.com";
+static const wchar_t *PATCHER_ZIP_PATH = L"/graemmli/PhoenixRC_BugFixPatcher/releases/download/v1.0/Phoenix_RC_BugfixPatcher_1.0.zip";
+static void openPatcher(bool start) {
     delTree(PatchDir); makeDirs(PatchDir);
-    std::wstring err, url = FALLBACK, api = PatchDir + L"\\latest.json";
-    if (httpGet(L"api.github.com", L"/repos/graemmli/PhoenixRC_BugFixPatcher/releases/latest", api, L"Looking for the latest BugfixPatcher", err)) {
-        std::vector<unsigned char> j; readAll(api, j); std::string t(j.begin(), j.end());
-        for (size_t p = 0; (p = t.find("\"browser_download_url\"", p)) != std::string::npos; p++) {
-            size_t a = t.find("\"https://", p + 22), e = a == std::string::npos ? a : t.find('"', a + 1);
-            if (e == std::string::npos) break;
-            std::string u = t.substr(a + 1, e - a - 1);
-            if (u.size() > 4 && !_stricmp(u.c_str() + u.size() - 4, ".zip")) { url = std::wstring(u.begin(), u.end()); break; }
-        }
-    } else postLog(L"GitHub release list not reachable (" + err + L") - using BugfixPatcher 1.0");
-    size_t hs = url.find(L"://") + 3, ps = url.find(L'/', hs);
-    std::wstring host = url.substr(hs, ps - hs), path = url.substr(ps), zip = PatchDir + L"\\patcher.zip";
-    postLog(L"Downloading the BugfixPatcher: " + url);
-    bool ok = false;
-    if (!httpGet(host.c_str(), path.c_str(), zip, L"Downloading the BugfixPatcher", err)) postLog(L"BugfixPatcher NOT started: " + err);
-    else if (!unzipAll(zip, PatchDir, err)) postLog(L"BugfixPatcher NOT started: " + err);
+    std::wstring err, zip = PatchDir + L"\\patcher.zip", dll;
+    postLog(L"Bugfix Patcher: fetching the fix DLL from https://" + std::wstring(PATCHER_ZIP_HOST) + PATCHER_ZIP_PATH + L" ...");
+    if (!httpGet(PATCHER_ZIP_HOST, PATCHER_ZIP_PATH, zip, L"Downloading the fix DLL", err)) postLog(L"Bugfix Patcher NOT opened: " + err);
+    else if (!unzipAll(zip, PatchDir, err)) postLog(L"Bugfix Patcher NOT opened: " + err);
+    else if ((dll = findFile(PatchDir, L"X3DAudio1_7", L".dll", 2)).empty()) postLog(L"Bugfix Patcher NOT opened: the fix DLL is missing in the download");
+    else if (!start) postLog(L"Test mode: fix DLL ready: " + dll);
     else {
-        std::wstring exe = findFile(PatchDir, L"Phoenix RC BugfixPatcher", L".exe", 2);
-        if (exe.empty()) postLog(L"BugfixPatcher NOT started: no patcher program in the download");
-        else if (!start) { postLog(L"Test mode: BugfixPatcher unpacked: " + exe + L" (not started)"); ok = true; }
-        else {
-            std::wstring wd = exe.substr(0, exe.find_last_of(L'\\'));
-            postLog(L"Starting the BugfixPatcher - choose the fixes there and press Apply, then close it ...");
-            if (!CliLog) PostMessageW(hWnd, WM_PROGRESS, 1000, (LPARAM) new std::wstring(L"BugfixPatcher open - choose the fixes, press Apply, then close it ..."));
-            SHELLEXECUTEINFOW se = { sizeof se }; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"runas"; se.lpFile = exe.c_str(); se.lpDirectory = wd.c_str(); se.nShow = SW_SHOWNORMAL;
-            if (!ShellExecuteExW(&se) || !se.hProcess) postLog(L"BugfixPatcher not started (administrator rights refused?).");
-            else { WaitForSingleObject(se.hProcess, INFINITE); CloseHandle(se.hProcess); postLog(L"BugfixPatcher closed."); ok = true; }
-        }
+        postLog(L"Bugfix Patcher open (administrator rights needed) - choose the fixes, press Apply, then close it.");
+        if (!CliLog) PostMessageW(hWnd, WM_PROGRESS, 1000, (LPARAM) new std::wstring(L"Bugfix Patcher open - choose the fixes, press Apply, then close it ..."));
+        wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring args = L"/bugfix \"" + dll + L"\"";
+        SHELLEXECUTEINFOW se = { sizeof se }; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"runas"; se.lpFile = exe; se.lpParameters = args.c_str(); se.nShow = SW_SHOWNORMAL;
+        if (!ShellExecuteExW(&se) || !se.hProcess) postLog(L"Bugfix Patcher not opened (administrator rights refused?).");
+        else { WaitForSingleObject(se.hProcess, INFINITE); CloseHandle(se.hProcess); postLog(L"Bugfix Patcher closed."); }
     }
     delTree(PatchDir);
-    return ok;
+    if (!CliLog) PostMessageW(hWnd, WM_FINISHED, 0, (LPARAM) new std::wstring(L"Bugfix Patcher closed."));
 }
 
 // ================================================================ worker: uninstall Phoenix
@@ -1469,6 +1451,7 @@ static HTREEITEM addCheck(const std::wstring &text, bool on) {
     if (on) TreeView_SetCheckState(hTree, h, TRUE);
     return h;
 }
+extern "C" int bugfix_patcher_main(HINSTANCE inst, const wchar_t *dllpath, PWSTR cmd, int show);   // ../PhoenixD3D9Fix/patcher.c
 static bool patcherFits() {   // the BugfixPatcher is made for 5.5.l and 6.0.i
     for (auto &d : Installs) { std::string v = readVer(d); if (v == "5.5.l" || v == "6.0.i") return true; }
     return false;
@@ -1478,10 +1461,11 @@ static void buildTree() {
     SendMessageW(hTree, WM_SETREDRAW, FALSE, 0);
     TreeView_DeleteAllItems(hTree);
     for (auto &t : Root.kids) clearHandles(*t);
-    hSoundsItem = hLauncherItem = hPatcherItem = hAnyItem = hStepItem[0] = hStepItem[1] = nullptr;
+    hSoundsItem = hLauncherItem = hAnyItem = hStepItem[0] = hStepItem[1] = nullptr;
     bool none = Installs.empty() && OldInstalls.empty();
     for (HWND b : hSetupBtn) ShowWindow(b, none ? SW_SHOW : SW_HIDE);
     ShowWindow(hUninstall, none ? SW_HIDE : SW_SHOW);
+    ShowWindow(hBugfix, !none && patcherFits() ? SW_SHOW : SW_HIDE);   // the BugfixPatcher is made for 5.5.l and 6.0.i
     ShowWindow(hNoPhoenix, none ? SW_SHOW : SW_HIDE);   // text with a clickable link instead of the tree
     ShowWindow(hTree, none ? SW_HIDE : SW_SHOW);
     if (none) {
@@ -1498,8 +1482,6 @@ static void buildTree() {
         if (CatalogOk) for (auto &t : Root.kids) addTree(*t, TVI_ROOT, t->name);
         hSoundsItem = addCheck(soundsLabel(), false);
         hLauncherItem = addCheck(launcherLabel(), false);
-        if (patcherFits()) hPatcherItem = addCheck(L"Phoenix RC BugfixPatcher by cpt sunday flyer (latest from GitHub)   - fixes ghost models after UAC, "
-                                                   L"low v6 online FPS and XAudio sound crashes; it opens at the end, you choose the fixes there", false);
         for (auto &t : Root.kids) if (t->h) TreeView_Expand(hTree, t->h, TVE_EXPAND);
     }
     SendMessageW(hTree, WM_SETREDRAW, TRUE, 0); InvalidateRect(hTree, nullptr, TRUE);
@@ -1530,6 +1512,7 @@ static void layout() {
     MoveWindow(hSetupBtn[0], gx, H - m - bh, gw, bh, TRUE);
     MoveWindow(hSetupBtn[1], gx + gw + m, H - m - bh, gw, bh, TRUE);
     MoveWindow(hUninstall, gx + gw + m, H - m - bh, gw, bh, TRUE);
+    MoveWindow(hBugfix, gx, H - m - bh, gw, bh, TRUE);
     MoveWindow(hThanks, m, H - m - bh + (bh - fh) / 2, gx - 2 * m, fh + 2, TRUE);
     MoveWindow(hClose, W - m - bw, H - m - bh, bw, bh, TRUE);
 }
@@ -1551,6 +1534,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         hSetupBtn[0] = CreateWindowExW(0, L"BUTTON", L"Install Phoenix 5.5.l", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 4, nullptr, nullptr);
         hSetupBtn[1] = CreateWindowExW(0, L"BUTTON", L"Install Phoenix 6.0.i", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 7, nullptr, nullptr);
         hUninstall = CreateWindowExW(0, L"BUTTON", L"Uninstall Phoenix...", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 8, nullptr, nullptr);
+        hBugfix = CreateWindowExW(0, L"BUTTON", L"Bugfix Patcher...", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 9, nullptr, nullptr);
         hNoPhoenix = CreateWindowExW(0, WC_LINK,
             L"No Phoenix RC installation was found on this PC.\n\n"
             L"Install Phoenix RC first: press \"Install Phoenix 5.5.l\" or \"Install Phoenix 6.0.i\" below. The installer (about 1.5 GB) "
@@ -1560,7 +1544,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 5, nullptr, nullptr);
         hThanks = CreateWindowExW(0, WC_LINK, L"Many thanks to <a href=\"https://www.rcgroups.com/simulators-172/\">www.rcgroups.com</a>",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 6, nullptr, nullptr);
-        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hSetupBtn[0], hSetupBtn[1], hUninstall, hNoPhoenix, hThanks }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
+        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hSetupBtn[0], hSetupBtn[1], hUninstall, hBugfix, hNoPhoenix, hThanks }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
         layout();
         addLog(L"Phoenix RC aio Installer " PROGRAM_VERSION_W);
         addLog(L"Installs into " + S.phx);
@@ -1642,7 +1626,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         SetWindowTextW(hClose, L"Close"); EnableWindow(hTree, TRUE);
         for (HWND b : hSetupBtn) EnableWindow(b, TRUE);
-        EnableWindow(hUninstall, TRUE);
+        EnableWindow(hUninstall, TRUE); EnableWindow(hBugfix, TRUE);
         updateInfo();
         return 0;
     case WM_CHECKCHANGED: {
@@ -1667,8 +1651,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) == 2 && !Busy) {
             auto sel = selection(); bool snd = isChecked(hSoundsItem) && SoundsMissing > 0, lau = isChecked(hLauncherItem) && LauncherOld > 0, any = isChecked(hAnyItem);
             static bool steps[2]; steps[0] = isChecked(hStepItem[0]); steps[1] = isChecked(hStepItem[1]);
-            bool pat = isChecked(hPatcherItem);
-            if (sel.empty() && !snd && !lau && !any && !steps[0] && !steps[1] && !pat) return 0;
+            if (sel.empty() && !snd && !lau && !any && !steps[0] && !steps[1]) return 0;
             if (!sel.empty() && Installs.empty() && OldInstalls.empty()) {
                 MessageBoxW(h, L"No Phoenix RC installation was found on this PC.\n\nModels, schemes and sites need Phoenix 5.5.l or newer. "
                                L"Please install Phoenix first, then start this installer again.", L"Phoenix RC aio Installer", MB_OK | MB_ICONINFORMATION);
@@ -1690,8 +1673,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                                 L"Phoenix RC aio Installer", MB_YESNO | MB_ICONWARNING) != IDYES) return 0;
             }
             Busy = true; Cancel = false; EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE); SetWindowTextW(hClose, L"Cancel");
-            RunPatcher = pat;
             std::thread(runInstall, sel, snd, lau, any, true, steps).detach();
+        } else if (LOWORD(wp) == 9 && !Busy) {
+            Busy = true; Cancel = false;
+            EnableWindow(hBugfix, FALSE); EnableWindow(hUninstall, FALSE); EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE);
+            std::thread(openPatcher, true).detach();
         } else if (LOWORD(wp) == 8 && !Busy) {
             std::wstring list; for (auto &d : Installs) list += L"Phoenix " + w1252(readVer(d)) + L":  " + d + L"\n";
             for (auto &d : OldInstalls) list += L"Phoenix 3/4:  " + d + L"\n";
@@ -1762,7 +1748,7 @@ static int runCli(const wchar_t *logPath, const wchar_t *folder) {
         if (p == "ANY") runInstall({}, false, false, true, false, noSteps);
         else if (p == "STEPS") runInstall({}, false, false, false, false, bothSteps);
         else if (p == "SETUP55" || p == "SETUP60") installPhoenix(p == "SETUP55" ? 0 : 1, false);
-        else if (p == "PATCHER") runPatcher(false);
+        else if (p == "PATCHER") openPatcher(false);
         else if (!f) { postLog(L"folder not found: " + std::wstring(folder)); rc = 1; }
         else { std::vector<std::pair<CatItem *, std::string>> sel; collectAll(*f, sel, p.substr(0, p.find('>'))); runInstall(sel, false, false, false, false, noSteps); }
     }
@@ -1773,6 +1759,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     int argc = 0; wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; i++) {
         if (!_wcsicmp(argv[i], L"/ziptest") && i + 2 < argc) { int n = 0; std::wstring e; return zipFolder(argv[i + 1], argv[i + 2], "Settings/", n, e) ? 0 : 1; }
+        if (!_wcsicmp(argv[i], L"/bugfix") && i + 1 < argc) return bugfix_patcher_main(GetModuleHandleW(nullptr), argv[i + 1], i + 2 < argc ? argv[i + 2] : nullptr, SW_SHOWNORMAL);   // "/list": test without window
         if (!_wcsicmp(argv[i], L"/uninstall") && i + 1 < argc) {
             std::vector<std::wstring> dirs; for (int j = i + 2; j < argc; j++) dirs.push_back(argv[j]);
             return uninstallElevated(argv[i + 1], dirs);
