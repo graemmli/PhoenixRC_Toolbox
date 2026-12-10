@@ -859,10 +859,11 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
     // 1. Phoenix program files first: 3/4 -> 5.0.r files, update packages (kept in %LOCALAPPDATA% until they are used everywhere)
     std::vector<std::pair<CatItem *, std::string>> pre;
     if (any) {
-        postLog(L"Upgrade to 5.0.r: checking " + AnyDir + L" ...");
-        for (auto &it : AnyItems) if (!fileHasMd5(it.rawTarget, it.size, it.md5)) pre.push_back({ &it, "Program" });
+        postLog(L"Upgrade to 5.0.r: downloading the original installer from the server ...");
+        for (auto &it : AnyItems) pre.push_back({ &it, "Program" });
     }
-    for (int i = 0; i < 2; i++) if (steps[i] && !fileHasMd5(StepItems[i].rawTarget, StepItems[i].size, StepItems[i].md5)) pre.push_back({ &StepItems[i], "Program" });
+    for (int i = 0; i < 2; i++) if (steps[i]) pre.push_back({ &StepItems[i], "Program" });
+    delTree(AnyDir); delTree(StepDir);   // always fresh from the server, nothing kept between runs
     unsigned long long total = 0, done = 0;
     auto fetch = [&](std::vector<std::pair<CatItem *, std::string>> &sel) {
     total = 0; done = 0; for (auto &s : sel) total += s.first->size;
@@ -965,19 +966,27 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
                 WaitForSingleObject(se.hProcess, INFINITE); CloseHandle(se.hProcess);
                 auto stillOld = findInstalls(true); Installs = findInstalls();
                 for (auto &d : Installs) { std::string v = readVer(d); if (!v.empty()) postLog(L"Phoenix " + w1252(v) + L" now in " + d); }
-                if (stillOld.size() < OldInstalls.size()) {
-                    postLog(L"Upgrade to 5.0.r done.");
-                    if (stillOld.empty()) delTree(AnyDir);
-                } else postLog(L"Upgrade to 5.0.r: the old installation is still there (installer cancelled?). The downloaded files are kept for the next try.");
+                if (stillOld.size() < OldInstalls.size()) postLog(L"Upgrade to 5.0.r done.");
+                else postLog(L"Upgrade to 5.0.r: the old installation is still there (installer cancelled?).");
                 OldInstalls = stillOld; countLaunchers();
             }
         }
     }
     // 2. everything that needs administrator rights in one go: update steps (5.5.l, then 6.0.i), launcher, engine sounds
     if (!stop && !Cancel && (steps[0] || steps[1] || sounds || launcher)) {
+        while (runAny && phoenixRunning()) {   // the Phoenix installer starts the launcher at its end: it must not run while files are replaced
+            postLog(L"Phoenix is running - please close it (launcher and simulator) to continue.");
+            if (CliLog || MessageBoxW(hWnd, L"Phoenix RC is running (the Phoenix installer starts it at its end).\n\nPlease close Phoenix completely, then press Retry.\n"
+                                            L"Cancel skips the update.", L"Phoenix RC aio Installer", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) {
+                postLog(L"Update skipped: Phoenix was still running."); steps[0] = steps[1] = false; sounds = launcher = false; failed++; break;
+            }
+        }
+    }
+    if (!stop && !Cancel && (steps[0] || steps[1] || sounds || launcher)) {
         if (runAny) runElevated(sounds, launcher, steps);
         else postLog(L"Test mode: elevated part not started.");
     }
+    if (runAny) { delTree(AnyDir); delTree(StepDir); }
     // 3. models, schemes, sites ... only when every Phoenix found is at least 5.5.l
     if (!sel.empty() && !stop && !Cancel) {
         if (belowMin()) {
@@ -1287,6 +1296,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
       LogFile = _wfopen(lf.c_str(), big ? L"w, ccs=UTF-8" : L"a, ccs=UTF-8"); }
     if (LogFile) { SYSTEMTIME t; GetLocalTime(&t); fwprintf(LogFile, L"\n===== %04d-%02d-%02d =====\n", t.wYear, t.wMonth, t.wDay); }
     delTree(S.stage);      // left over from an interrupted installation
+    delTree(AnyDir); delTree(StepDir);   // update files are always downloaded fresh
     readIdList(S.instDat, S.installed); readIdList(S.skipDat, S.skipped);
 
     for (int i = 1; i < argc; i++) if (!_wcsicmp(argv[i], L"/cli") && i + 1 < argc) return runCli(argv[i + 1], i + 2 < argc ? argv[i + 2] : nullptr);
