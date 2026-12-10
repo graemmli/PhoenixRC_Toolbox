@@ -886,7 +886,31 @@ static bool phoenixRunning() {
     CloseHandle(s); return run;
 }
 
-struct Xfer { CatItem *it; std::string top; uint32_t tid = 0, got = 0; bool haveTid = false; std::vector<unsigned char> buf; clk::time_point last; int tries = 0, attempt = 1, bad = 0; };
+struct Xfer { CatItem *it; std::string top; uint32_t tid = 0, got = 0; bool haveTid = false; std::vector<unsigned char> buf; clk::time_point last; int tries = 0, attempt = 1, bad = 0;
+              uint32_t vpos = 0; int rewinds = 0; std::vector<unsigned char> tmp; };   // vpos: next .pkg chunk to check while it arrives
+
+// .pkg downloads: every zlib chunk is unpacked as soon as it is complete. A damaged one (the byte sum of a piece misses some damage)
+// returns its start offset, so only that chunk is asked again instead of the whole package. UINT32_MAX = all fine so far.
+static uint32_t firstBadChunk(Xfer &x) {
+    const unsigned char *b = x.buf.data(); uint32_t got = x.got, size = (uint32_t) x.buf.size();
+    if (x.vpos == 0) {
+        if (got < 3) return UINT32_MAX;
+        uint32_t h = 3 + (b[1] | (b[2] << 8)) + 2;
+        if (h > size) return UINT32_MAX;                  // not a normal header: the final check decides
+        if (got < h) return UINT32_MAX;
+        x.vpos = h;
+    }
+    while (x.vpos + 8 <= got) {
+        uint32_t cs, us; memcpy(&cs, b + x.vpos, 4); memcpy(&us, b + x.vpos + 4, 4);
+        if ((unsigned long long) x.vpos + 8 + cs > size || us > (1u << 30)) return x.vpos;   // chunk header damaged
+        if (x.vpos + 8 + cs > got) break;
+        if (x.tmp.size() < us) x.tmp.resize(us);
+        uLongf dl = us;
+        if (uncompress(x.tmp.data(), &dl, b + x.vpos + 8, cs) != Z_OK || dl != us) return x.vpos;
+        x.vpos += 8 + cs;
+    }
+    return UINT32_MAX;
+}
 
 // returns false when everything must stop (disk full); x.attempt = 0 asks for a new download (damaged in transfer)
 static bool installOne(Xfer &x, int &ok, int &skipped, int &failed) {
@@ -1068,6 +1092,10 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
                         bad = crc32(0, x->buf.data() + off, n) != x->it->blockCrc[off / 131072];
                     if (bad) { if (++x->bad < 200) request(*x); continue; }   // after 200 bad pieces: timeout path
                     x->got += n; x->tries = 0; done += n; speedBytes += n;
+                    if (x->it->rawTarget.empty() && x->rewinds < 100) {
+                        uint32_t from = firstBadChunk(*x);
+                        if (from != UINT32_MAX) { postLog(w1252(x->it->name) + L": damaged block at " + std::to_wstring(from) + L", fetching just that part again"); done -= x->got - from; x->got = from; x->rewinds++; x->bad++; request(*x); continue; }
+                    }
                     if (x->got >= x->buf.size()) { BitStream q; q.Write((unsigned char) PX_FILE_DONE); q.Write(x->tid); net.send(q); }
                     else request(*x);
                 }
@@ -1078,7 +1106,7 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
                 if (x.haveTid && x.got >= x.buf.size()) {
                     if (!(x.it->rawTarget.empty() ? installOne(x, ok, skipped, failed) : rawDone(x, ok, failed))) { stop = true; }
                     if (x.attempt < 0 && !stop && !Cancel) {         // download again
-                        done -= x.got; x.attempt = 1 - x.attempt; x.got = 0; x.tries = 0; open(x); i++;
+                        done -= x.got; x.attempt = 1 - x.attempt; x.got = 0; x.tries = 0; x.vpos = 0; x.rewinds = 0; open(x); i++;
                         continue;
                     }
                     finished++; act.erase(act.begin() + i);
