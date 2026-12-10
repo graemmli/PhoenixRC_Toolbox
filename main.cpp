@@ -1,0 +1,907 @@
+// Phoenix RC aio Installer
+// Reads the download catalog from the Phoenix download server (same protocol as the simulator), compares it with
+// Documents\PhoenixRC\Downloaded\installed.dat and installs whole categories. Engine sounds are built in and go
+// into the Phoenix program folder(s) (needs administrator rights, done by a second, elevated instance).
+//
+//   "Phoenix RC aio Installer.exe" [/server host[:port]]
+//   "Phoenix RC aio Installer.exe" /installsounds <logfile>      (internal, elevated)
+//
+// Rules: existing files are never overwritten (except when the catalog has a newer version of an installed package).
+// A model/site package whose folder already exists is skipped (other variant or installed by hand).
+
+#ifndef UNICODE
+#define UNICODE
+#endif
+#ifndef _UNICODE
+#define _UNICODE
+#endif
+#define _WIN32_WINNT 0x0A00
+#define WINVER 0x0A00
+#include "MessageIdentifiers.h"
+#include "BitStream.h"
+#include "RakPeerInterface.h"
+
+#include <windows.h>
+#include <commctrl.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <tlhelp32.h>
+#include <zlib.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "version.h"
+
+using namespace RakNet;
+using clk = std::chrono::steady_clock;
+
+static const unsigned char PX_FOLDER = 0x8a, PX_FILE_OPEN = 0x91, PX_FILE_DONE = 0x92, PX_FILE_DATA = 0x94;
+static const char *DEFAULT_HOST = "phoenix-sim-online.com";
+static const unsigned short DEFAULT_PORT = 65001;
+static const int PARALLEL = 4;
+
+// ================================================================ helpers
+static std::wstring w1252(const std::string &s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(1252, 0, s.data(), (int) s.size(), nullptr, 0);
+    std::wstring w(n, L'\0'); MultiByteToWideChar(1252, 0, s.data(), (int) s.size(), &w[0], n); return w;
+}
+static std::string lower(std::string s) { for (char &c : s) c = (char) tolower((unsigned char) c); return s; }
+static std::wstring fmtBytes(unsigned long long b) {
+    wchar_t t[64];
+    if (b >= (1ull << 30)) swprintf(t, 64, L"%.2f GB", b / 1073741824.0);
+    else if (b >= (1ull << 20)) swprintf(t, 64, L"%.1f MB", b / 1048576.0);
+    else swprintf(t, 64, L"%.0f KB", b / 1024.0);
+    return t;
+}
+static std::wstring longPath(const std::wstring &p) { return p.compare(0, 4, L"\\\\?\\") == 0 ? p : L"\\\\?\\" + p; }
+static bool exists(const std::wstring &p) { return GetFileAttributesW(longPath(p).c_str()) != INVALID_FILE_ATTRIBUTES; }
+static bool makeDirs(const std::wstring &dir) {
+    if (dir.size() < 3 || exists(dir)) return true;
+    size_t cut = dir.find_last_of(L'\\');
+    if (cut != std::wstring::npos && cut > 2 && !makeDirs(dir.substr(0, cut))) return false;
+    return CreateDirectoryW(longPath(dir).c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+}
+static bool writeFile(const std::wstring &path, const unsigned char *d, size_t n, bool overwrite) {
+    size_t cut = path.find_last_of(L'\\');
+    if (cut != std::wstring::npos && !makeDirs(path.substr(0, cut))) return false;
+    HANDLE f = CreateFileW(longPath(path).c_str(), GENERIC_WRITE, 0, nullptr, overwrite ? CREATE_ALWAYS : CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    while (n && ok) { DWORD w = 0, part = (DWORD) (n > (1u << 30) ? (1u << 30) : n); ok = WriteFile(f, d, part, &w, nullptr) && w == part; d += part; n -= part; }
+    CloseHandle(f);
+    if (!ok) DeleteFileW(longPath(path).c_str());
+    return ok;
+}
+static std::wstring knownFolder(int csidl) {
+    wchar_t p[MAX_PATH] = L"";
+    if (FAILED(SHGetFolderPathW(nullptr, csidl, nullptr, 0, p))) return L"";
+    return p;
+}
+static unsigned long long freeBytes(const std::wstring &path) {
+    std::wstring p = path;
+    while (!p.empty() && !exists(p)) { size_t c = p.find_last_of(L'\\'); if (c == std::wstring::npos) break; p.resize(c); }
+    ULARGE_INTEGER fb; if (GetDiskFreeSpaceExW((p + L"\\").c_str(), &fb, nullptr, nullptr)) return fb.QuadPart;
+    return 0;
+}
+
+static void delTree(const std::wstring &p) {
+    WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW((longPath(p) + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+            std::wstring c = p + L"\\" + fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) delTree(c);
+            else { SetFileAttributesW(longPath(c).c_str(), FILE_ATTRIBUTE_NORMAL); DeleteFileW(longPath(c).c_str()); }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(longPath(p).c_str());
+}
+static bool moveTo(const std::wstring &from, const std::wstring &to, bool replace) {
+    size_t cut = to.find_last_of(L'\\');
+    if (cut != std::wstring::npos && !makeDirs(to.substr(0, cut))) return false;
+    return MoveFileExW(longPath(from).c_str(), longPath(to).c_str(), replace ? MOVEFILE_REPLACE_EXISTING : 0) != 0;
+}
+
+// ================================================================ .pkg format
+// header: u8 flag, u16 len + version text, u16 chunks, per chunk u32 compressed, u32 raw, zlib data.
+// payload: u16 sections, per section u16 location (0 = program folder, 1 = Documents\PhoenixRC), u16 nodes;
+// node: u8 isDir, u16 len + name; dir: u16 children; file: u16 len + source path, u32 size, data, u16 0.
+struct PkgFile { int loc; std::string rel; size_t off, size; };
+struct Pkg { std::vector<unsigned char> payload; std::vector<PkgFile> files; unsigned long long raw = 0; };
+
+static bool parsePkg(const unsigned char *b, size_t len, Pkg &pkg, std::wstring &err) {
+    auto need = [&](size_t q, size_t n) { return q + n <= len; };
+    size_t q = 0;
+    if (!need(q, 3)) { err = L"package too short"; return false; }
+    unsigned vlen = b[1] | (b[2] << 8); q = 3 + vlen;
+    if (!need(q, 2)) { err = L"package header damaged"; return false; }
+    unsigned nch = b[q] | (b[q + 1] << 8); q += 2;
+    for (unsigned i = 0; i < nch; i++) {
+        if (!need(q, 8)) { err = L"package chunk table damaged"; return false; }
+        uint32_t cs, us; memcpy(&cs, b + q, 4); memcpy(&us, b + q + 4, 4); q += 8;
+        if (!need(q, cs) || us > (1u << 30)) { err = L"package incomplete"; return false; }
+        size_t at = pkg.payload.size(); pkg.payload.resize(at + us);
+        uLongf dl = us;
+        if (uncompress(pkg.payload.data() + at, &dl, b + q, cs) != Z_OK || dl != us) { err = L"package data damaged (zlib)"; return false; }
+        q += cs;
+    }
+    pkg.raw = pkg.payload.size();
+    const unsigned char *d = pkg.payload.data(); size_t n = pkg.payload.size(), p = 0; bool bad = false;
+    auto u8 = [&]() -> unsigned { if (p + 1 > n) { bad = true; return 0; } return d[p++]; };
+    auto u16 = [&]() -> unsigned { if (p + 2 > n) { bad = true; return 0; } unsigned v = d[p] | (d[p + 1] << 8); p += 2; return v; };
+    auto u32 = [&]() -> uint32_t { if (p + 4 > n) { bad = true; return 0; } uint32_t v; memcpy(&v, d + p, 4); p += 4; return v; };
+    auto str = [&]() -> std::string { unsigned k = u16(); if (bad || p + k > n) { bad = true; return ""; } std::string s((const char *) d + p, k); p += k; return s; };
+    std::function<void(const std::string &, int, int)> walk = [&](const std::string &pre, int loc, int depth) {
+        if (bad || depth > 64) { bad = true; return; }
+        unsigned dir = u8(); std::string name = str();
+        if (dir == 1) { unsigned k = u16(); for (unsigned i = 0; i < k && !bad; i++) walk(pre + name + "/", loc, depth + 1); }
+        else {
+            str(); uint32_t sz = u32();
+            if (bad || p + sz > n) { bad = true; return; }
+            pkg.files.push_back({ loc, pre + name, p, sz }); p += sz; u16();
+        }
+    };
+    unsigned sections = u16();
+    for (unsigned s = 0; s < sections && !bad; s++) {
+        int loc = (int) u16(); unsigned k = u16();
+        for (unsigned i = 0; i < k && !bad; i++) walk("", loc, 0);
+    }
+    if (bad) { err = L"package contents damaged"; return false; }
+    return true;
+}
+// relative path from a package -> Windows path below base; empty if unsafe
+static std::wstring safeJoin(const std::wstring &base, const std::string &rel) {
+    std::wstring out = base; size_t a = 0;
+    while (a <= rel.size()) {
+        size_t e = rel.find('/', a); if (e == std::string::npos) e = rel.size();
+        std::string part = rel.substr(a, e - a);
+        if (part.empty() || part == "." || part == ".." || part.find(':') != std::string::npos || part.find('\\') != std::string::npos) return L"";
+        out += L"\\" + w1252(part);
+        a = e + 1;
+    }
+    return out;
+}
+
+// ================================================================ engine sounds (built in, resource "SOUNDS")
+static bool soundsPkg(Pkg &pkg, std::wstring &err) {
+    HRSRC r = FindResourceW(nullptr, L"SOUNDS", MAKEINTRESOURCEW(10));
+    HGLOBAL g = r ? LoadResource(nullptr, r) : nullptr;
+    const unsigned char *b = g ? (const unsigned char *) LockResource(g) : nullptr;
+    if (!b) { err = L"sound data missing in the installer"; return false; }
+    return parsePkg(b, SizeofResource(nullptr, r), pkg, err);
+}
+
+// Phoenix program folders (same search as the BugfixPatcher)
+static bool isPhoenixDir(const std::wstring &d) { return exists(d + L"\\Simulator.exe") && exists(d + L"\\PhoenixRC.exe"); }
+static void addInstall(std::vector<std::wstring> &v, std::wstring d) {
+    wchar_t full[MAX_PATH]; if (!GetFullPathNameW(d.c_str(), MAX_PATH, full, nullptr)) return;
+    d = full; while (d.size() > 3 && (d.back() == L'\\' || d.back() == L'/')) d.pop_back();
+    for (auto &x : v) if (!_wcsicmp(x.c_str(), d.c_str())) return;
+    if (isPhoenixDir(d)) v.push_back(d);
+}
+static void scanDirs(std::vector<std::wstring> &v, const std::wstring &dir, int depth) {
+    if (isPhoenixDir(dir)) { addInstall(v, dir); return; }
+    if (depth <= 0) return;
+    static const wchar_t *skip[] = { L"Windows", L"Users", L"ProgramData", L"$Recycle.Bin", L"System Volume Information", L"Recovery",
+                                     L"PerfLogs", L"$WinREAgent", L"Microsoft", L"WindowsApps", L"Common Files", L"node_modules", nullptr };
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchLimitToDirectories, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || fd.cFileName[0] == L'.') continue;
+        bool sk = false; for (int i = 0; skip[i]; i++) if (!_wcsicmp(fd.cFileName, skip[i])) sk = true;
+        if (!sk) scanDirs(v, dir + L"\\" + fd.cFileName, depth - 1);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+static void fromUninstall(std::vector<std::wstring> &v, HKEY root, REGSAM view) {
+    HKEY k; if (RegOpenKeyExW(root, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", 0, KEY_READ | view, &k)) return;
+    wchar_t sub[256];
+    for (DWORD i = 0;; i++) {
+        DWORD sl = 256; if (RegEnumKeyExW(k, i, sub, &sl, nullptr, nullptr, nullptr, nullptr)) break;
+        HKEY e; if (RegOpenKeyExW(k, sub, 0, KEY_READ | view, &e)) continue;
+        wchar_t name[256] = L"", loc[MAX_PATH] = L"", icon[MAX_PATH] = L"";
+        DWORD l1 = sizeof name - 2, l2 = sizeof loc - 2, l3 = sizeof icon - 2;
+        RegQueryValueExW(e, L"DisplayName", nullptr, nullptr, (BYTE *) name, &l1);
+        RegQueryValueExW(e, L"InstallLocation", nullptr, nullptr, (BYTE *) loc, &l2);
+        RegQueryValueExW(e, L"DisplayIcon", nullptr, nullptr, (BYTE *) icon, &l3);
+        RegCloseKey(e);
+        if (!wcsstr(name, L"Phoenix")) continue;
+        if (loc[0]) addInstall(v, loc);
+        if (icon[0]) {
+            wchar_t *s = icon; if (*s == L'"') s++;
+            wchar_t *a = wcsrchr(s, L'\\'), *b = wcsrchr(s, L'/'), *c = a > b ? a : b;
+            if (c) { *c = 0; addInstall(v, s); }
+        }
+    }
+    RegCloseKey(k);
+}
+static std::vector<std::wstring> findInstalls() {
+    std::vector<std::wstring> v;
+    fromUninstall(v, HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY); fromUninstall(v, HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY); fromUninstall(v, HKEY_CURRENT_USER, 0);
+    for (int c : { CSIDL_PROGRAM_FILESX86, CSIDL_PROGRAM_FILES }) { std::wstring pf = knownFolder(c); if (!pf.empty()) scanDirs(v, pf, 2); }
+    DWORD drives = GetLogicalDrives();
+    for (int d = 0; d < 26; d++) {
+        if (!(drives & (1u << d))) continue;
+        wchar_t root[4] = { (wchar_t) (L'A' + d), L':', L'\\', 0 };
+        if (GetDriveTypeW(root) != DRIVE_FIXED) continue;
+        root[2] = 0; scanDirs(v, root, 3);
+    }
+    return v;
+}
+// how many sound files are missing in the given install
+static int missingSounds(const Pkg &s, const std::wstring &dir) {
+    int m = 0; for (auto &f : s.files) if (f.loc == 0) { std::wstring t = safeJoin(dir, f.rel); if (!t.empty() && !exists(t)) m++; }
+    return m;
+}
+// elevated instance: write missing sound files into every install, log to file. Exit code = number of errors.
+static int installSoundsElevated(const wchar_t *logPath) {
+    FILE *log = _wfopen(logPath, L"w, ccs=UTF-8");
+    auto L = [&](const std::wstring &s) { if (log) { fwprintf(log, L"%ls\n", s.c_str()); fflush(log); } };
+    Pkg s; std::wstring err;
+    if (!soundsPkg(s, err)) { L(L"ERROR: " + err); if (log) fclose(log); return 1; }
+    auto inst = findInstalls(); int errors = 0;
+    if (inst.empty()) { L(L"ERROR: no Phoenix installation found"); errors++; }
+    for (auto &dir : inst) {
+        int wrote = 0, had = 0, failed = 0;
+        for (auto &f : s.files) {
+            if (f.loc != 0) continue;
+            std::wstring t = safeJoin(dir, f.rel);
+            if (t.empty()) { failed++; continue; }
+            if (exists(t)) { had++; continue; }
+            if (writeFile(t, s.payload.data() + f.off, f.size, false)) wrote++; else { failed++; L(L"  could not write " + t); }
+        }
+        wchar_t b[512]; swprintf(b, 512, L"%ls: %d sound files installed, %d already there%ls", dir.c_str(), wrote, had, failed ? L", ERRORS" : L"");
+        L(b); errors += failed;
+    }
+    if (log) fclose(log);
+    return errors;
+}
+
+// ================================================================ catalog
+struct CatItem { std::string name, id, file; float version = 0; uint32_t size = 0; };
+struct CatFolder {
+    std::string name, path; int top = 0;
+    std::vector<CatItem> files; std::vector<std::unique_ptr<CatFolder>> kids;
+    HTREEITEM h = nullptr;
+};
+enum { ST_NEW, ST_UPDATE, ST_HAVE };
+
+struct State {
+    std::wstring docs, phx, instDat, skipDat, stage;
+    std::map<std::string, float> installed, skipped;     // key = lower-case id
+    std::mutex mx;
+    int status(const CatItem &it) {
+        std::lock_guard<std::mutex> g(mx);
+        std::string k = lower(it.id);
+        auto a = installed.find(k);
+        if (a != installed.end()) return a->second + 1e-4f >= it.version ? ST_HAVE : ST_UPDATE;
+        auto b = skipped.find(k);
+        if (b != skipped.end() && b->second + 1e-4f >= it.version) return ST_HAVE;
+        return ST_NEW;
+    }
+};
+static State S;
+
+static void readIdList(const std::wstring &path, std::map<std::string, float> &m) {
+    m.clear();
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    std::string all; char buf[65536]; DWORD r;
+    while (ReadFile(f, buf, sizeof buf, &r, nullptr) && r) all.append(buf, r);
+    CloseHandle(f);
+    size_t a = 0;
+    while (a < all.size()) {
+        size_t e = all.find('\n', a); if (e == std::string::npos) e = all.size();
+        std::string line = all.substr(a, e - a); a = e + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+        size_t c = line.find(','); if (c == std::string::npos || c == 0) continue;
+        m[lower(line.substr(0, c))] = (float) atof(line.c_str() + c + 1);
+    }
+}
+static bool appendLine(const std::wstring &path, const std::string &line) {
+    size_t cut = path.find_last_of(L'\\'); makeDirs(path.substr(0, cut));
+    HANDLE f = CreateFileW(path.c_str(), FILE_APPEND_DATA | GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    std::string out = line + "\r\n";
+    LARGE_INTEGER sz; GetFileSizeEx(f, &sz);
+    if (sz.QuadPart > 0) {   // make sure the last line ends with a line break
+        char last = 0; DWORD r = 0; SetFilePointer(f, -1, nullptr, FILE_END);
+        if (ReadFile(f, &last, 1, &r, nullptr) && r == 1 && last != '\n') out = "\r\n" + out;
+    }
+    DWORD w = 0; bool ok = WriteFile(f, out.data(), (DWORD) out.size(), &w, nullptr) && w == out.size();
+    CloseHandle(f); return ok;
+}
+// replace the line of an id (update of an installed package)
+static bool replaceLine(const std::wstring &path, const std::string &id, const std::string &line) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return appendLine(path, line);
+    std::string all; char buf[65536]; DWORD r;
+    while (ReadFile(f, buf, sizeof buf, &r, nullptr) && r) all.append(buf, r);
+    CloseHandle(f);
+    std::string out, key = lower(id); bool done = false; size_t a = 0;
+    while (a < all.size()) {
+        size_t e = all.find('\n', a); if (e == std::string::npos) e = all.size();
+        std::string l = all.substr(a, e - a); a = e + 1;
+        while (!l.empty() && l.back() == '\r') l.pop_back();
+        if (l.empty()) continue;
+        size_t c = l.find(',');
+        if (c != std::string::npos && lower(l.substr(0, c)) == key) { if (!done) out += line + "\r\n"; done = true; }
+        else out += l + "\r\n";
+    }
+    if (!done) out += line + "\r\n";
+    std::wstring tmp = path + L".tmp";
+    if (!writeFile(tmp, (const unsigned char *) out.data(), out.size(), true)) return false;
+    return MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+}
+
+// ================================================================ network
+struct Net {
+    RakPeerInterface *p = nullptr; SystemAddress srv; bool up = false;
+    std::string host; unsigned short port = DEFAULT_PORT;
+    ~Net() { close(); }
+    void close() { if (p) { p->Shutdown(300); RakPeerInterface::DestroyInstance(p); p = nullptr; } up = false; }
+    bool connect(std::wstring &err) {
+        close();
+        p = RakPeerInterface::GetInstance();
+        SocketDescriptor sd(0, 0);
+        if (p->Startup(1, &sd, 1) != RAKNET_STARTED) { err = L"could not start networking"; return false; }
+        p->SetTimeoutTime(30000, UNASSIGNED_SYSTEM_ADDRESS);
+        if (p->Connect(host.c_str(), port, nullptr, 0) != CONNECTION_ATTEMPT_STARTED) { err = L"could not resolve the server address"; return false; }
+        auto t0 = clk::now();
+        while (clk::now() - t0 < std::chrono::seconds(15)) {
+            for (Packet *k = p->Receive(); k; p->DeallocatePacket(k), k = p->Receive()) {
+                if (k->data[0] == ID_CONNECTION_REQUEST_ACCEPTED) { srv = k->systemAddress; up = true; }
+                else if (k->data[0] == ID_CONNECTION_ATTEMPT_FAILED || k->data[0] == ID_NO_FREE_INCOMING_CONNECTIONS) { err = L"the server does not answer"; return false; }
+            }
+            if (up) return true;
+            Sleep(10);
+        }
+        err = L"the server does not answer"; return false;
+    }
+    void send(BitStream &b) { p->Send(&b, HIGH_PRIORITY, RELIABLE_ORDERED, 0, srv, false); }
+    static void wstr(BitStream &b, const std::string &s) { unsigned short n = (unsigned short) s.size(); b.Write(n); b.WriteAlignedBytes((const unsigned char *) s.data(), n); }
+    static bool rstr(BitStream &b, std::string &s) { unsigned short n = 0; if (!b.Read(n)) return false; s.assign(n, '\0'); return !n || b.ReadAlignedBytes((unsigned char *) &s[0], n); }
+
+    // 0x8a: contents of one catalog folder
+    bool folder(CatFolder &f, std::wstring &err) {
+        BitStream q; q.Write((unsigned char) PX_FOLDER); wstr(q, f.path); send(q);
+        auto t0 = clk::now();
+        while (clk::now() - t0 < std::chrono::seconds(20)) {
+            for (Packet *k = p->Receive(); k; p->DeallocatePacket(k), k = p->Receive()) {
+                if (k->data[0] == ID_CONNECTION_LOST || k->data[0] == ID_DISCONNECTION_NOTIFICATION) { up = false; err = L"connection lost"; p->DeallocatePacket(k); return false; }
+                if (k->data[0] != PX_FOLDER) continue;
+                BitStream r(k->data, k->length, false); r.IgnoreBytes(1);
+                unsigned short n = 0; r.Read(n); bool ok = true;
+                for (int i = 0; i < n && ok; i++) {
+                    std::string name, icon; unsigned char isFile = 0;
+                    ok = rstr(r, name) && rstr(r, icon) && r.Read(isFile);
+                    if (!ok) break;
+                    if (isFile) {
+                        CatItem it; std::string desc, author, date; unsigned char mv[12]; unsigned short rating;
+                        ok = rstr(r, it.id) && rstr(r, it.file) && rstr(r, desc) && rstr(r, author) && r.Read(it.version) &&
+                             r.ReadAlignedBytes(mv, 12) && r.Read(it.size) && rstr(r, date) && r.Read(rating);
+                        it.name = name;
+                        if (ok && !it.file.empty() && !it.id.empty()) f.files.push_back(it);
+                    } else {
+                        unsigned char nf; ok = r.Read(nf);
+                        auto sub = std::make_unique<CatFolder>(); sub->name = name; sub->path = f.path.empty() ? name : f.path + ">" + name;
+                        f.kids.push_back(std::move(sub));
+                    }
+                }
+                p->DeallocatePacket(k);
+                if (!ok) { err = L"catalog answer damaged"; return false; }
+                return true;
+            }
+            Sleep(5);
+        }
+        err = L"no answer from the server (catalog)"; return false;
+    }
+};
+
+// ================================================================ GUI state
+enum { WM_LOG = WM_APP + 1, WM_CATALOG, WM_PROGRESS, WM_FINISHED, WM_CHECKCHANGED };
+static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose;
+static HFONT hFont;
+static CatFolder Root;
+static std::atomic<bool> Busy{ false }, Cancel{ false };
+static std::string Host = DEFAULT_HOST; static unsigned short Port = DEFAULT_PORT;
+static Pkg Sounds; static bool SoundsOk = false; static std::vector<std::wstring> Installs; static int SoundsMissing = 0;
+static HTREEITEM hSoundsItem = nullptr;
+static bool InCheck = false;
+// unpacked size relative to package size (measured on the catalog of 10.12.2026), per top category
+static double ratioFor(const std::string &top) {
+    std::string t = lower(top);
+    if (t == "models") return 4.8; if (t == "schemes") return 4.2; if (t == "sites") return 2.0; return 1.2;
+}
+
+static FILE *CliLog = nullptr;
+static void postLog(const std::wstring &s) { if (CliLog) { fwprintf(CliLog, L"%ls\n", s.c_str()); fflush(CliLog); return; } PostMessageW(hWnd, WM_LOG, 0, (LPARAM) new std::wstring(s)); }
+static FILE *LogFile = nullptr;   // complete log: %LOCALAPPDATA%\Phoenix RC aio Installer\install.log
+static void addLog(const std::wstring &s) {
+    SYSTEMTIME t; GetLocalTime(&t); wchar_t ts[16]; swprintf(ts, 16, L"%02d:%02d:%02d  ", t.wHour, t.wMinute, t.wSecond);
+    std::wstring line = ts + s + L"\r\n";
+    if (LogFile) { fwprintf(LogFile, L"%ls %ls\n", ts, s.c_str()); fflush(LogFile); }
+    int len = GetWindowTextLengthW(hLog);
+    if (len > 2000000) {   // keep the window fast: drop the oldest lines (everything stays in install.log)
+        int cut = (int) SendMessageW(hLog, EM_LINEINDEX, SendMessageW(hLog, EM_LINEFROMCHAR, 1000000, 0) + 1, 0);
+        SendMessageW(hLog, EM_SETSEL, 0, cut); SendMessageW(hLog, EM_REPLACESEL, FALSE, (LPARAM) L"");
+        len = GetWindowTextLengthW(hLog);
+    }
+    SendMessageW(hLog, EM_SETSEL, len, len); SendMessageW(hLog, EM_REPLACESEL, FALSE, (LPARAM) line.c_str());
+}
+
+struct Counts { int all = 0, have = 0, todo = 0; unsigned long long dl = 0; double disk = 0; };
+static void countFolder(const CatFolder &f, Counts &c, const std::string &top) {
+    for (auto &it : f.files) {
+        c.all++; int st = S.status(it);
+        if (st == ST_HAVE) c.have++; else { c.todo++; c.dl += it.size; c.disk += it.size * ratioFor(top); }
+    }
+    for (auto &k : f.kids) countFolder(*k, c, top);
+}
+static std::wstring labelFor(const CatFolder &f, const std::string &top) {
+    Counts c; countFolder(f, c, top);
+    wchar_t b[512];
+    if (c.todo == 0) swprintf(b, 512, L"%ls   (%d items, all installed)", w1252(f.name).c_str(), c.all);
+    else swprintf(b, 512, L"%ls   (%d items, %d installed, %d to install: %ls)", w1252(f.name).c_str(), c.all, c.have, c.todo, fmtBytes(c.dl).c_str());
+    return b;
+}
+static void setLabel(HTREEITEM h, const std::wstring &s) {
+    TVITEMW tv = {}; tv.mask = TVIF_TEXT; tv.hItem = h; tv.pszText = (LPWSTR) s.c_str(); TreeView_SetItem(hTree, &tv);
+}
+static bool isChecked(HTREEITEM h) { return h && TreeView_GetCheckState(hTree, h) == 1; }
+static void addTree(CatFolder &f, HTREEITEM parent, const std::string &top) {
+    TVINSERTSTRUCTW ins = {}; ins.hParent = parent; ins.hInsertAfter = TVI_LAST;
+    std::wstring l = labelFor(f, top); ins.item.mask = TVIF_TEXT | TVIF_PARAM; ins.item.pszText = (LPWSTR) l.c_str(); ins.item.lParam = (LPARAM) &f;
+    f.h = TreeView_InsertItem(hTree, &ins);
+    for (auto &k : f.kids) addTree(*k, f.h, top);
+}
+static void relabel(CatFolder &f, const std::string &top) { if (f.h) setLabel(f.h, labelFor(f, top)); for (auto &k : f.kids) relabel(*k, top); }
+static std::wstring soundsLabel() {
+    wchar_t b[512];
+    int engines = 0; for (auto &f : Sounds.files) if (f.rel.size() > 4 && lower(f.rel.substr(f.rel.size() - 4)) == ".pxe") engines++;
+    if (!SoundsOk) return L"Engine Sounds (built in)   - not available";
+    if (Installs.empty()) swprintf(b, 512, L"Engine Sounds (built in, %d engines)   - no Phoenix installation found", engines);
+    else if (SoundsMissing == 0) swprintf(b, 512, L"Engine Sounds (built in, %d engines)   (all installed in %d Phoenix folder(s))", engines, (int) Installs.size());
+    else swprintf(b, 512, L"Engine Sounds (built in, %d engines)   (%d files to install in %d Phoenix folder(s), needs administrator rights)", engines, SoundsMissing, (int) Installs.size());
+    return b;
+}
+
+// selected packages in catalog order (a folder's own files count when the folder is checked)
+static void collect(CatFolder &f, std::vector<std::pair<CatItem *, std::string>> &out, const std::string &top) {
+    if (isChecked(f.h)) for (auto &it : f.files) if (S.status(it) != ST_HAVE) out.push_back({ &it, top });
+    for (auto &k : f.kids) collect(*k, out, top);
+}
+static std::vector<std::pair<CatItem *, std::string>> selection() {
+    std::vector<std::pair<CatItem *, std::string>> v;
+    for (auto &t : Root.kids) collect(*t, v, t->name);
+    return v;
+}
+static void updateInfo() {
+    auto sel = selection(); unsigned long long dl = 0; double disk = 0;
+    for (auto &s : sel) { dl += s.first->size; disk += s.first->size * ratioFor(s.second); }
+    unsigned long long fr = freeBytes(S.phx);
+    wchar_t b[600];
+    swprintf(b, 600, L"Target: %ls      Free: %ls\r\nSelected: %d packages, download %ls, about %ls on disk%ls%ls",
+             S.phx.c_str(), fmtBytes(fr).c_str(), (int) sel.size(), fmtBytes(dl).c_str(), fmtBytes((unsigned long long) disk).c_str(),
+             isChecked(hSoundsItem) && SoundsMissing ? L"  + engine sounds" : L"",
+             disk > (double) fr ? L"   - NOT ENOUGH FREE SPACE" : L"");
+    SetWindowTextW(hInfo, b);
+    EnableWindow(hInstall, !Busy && (!sel.empty() || (isChecked(hSoundsItem) && SoundsMissing)));
+}
+static void checkChildren(HTREEITEM h, bool on) {
+    for (HTREEITEM c = TreeView_GetChild(hTree, h); c; c = TreeView_GetNextSibling(hTree, c)) { TreeView_SetCheckState(hTree, c, on); checkChildren(c, on); }
+}
+
+// ================================================================ worker: catalog
+static void loadCatalog() {
+    Net net; net.host = Host; net.port = Port; std::wstring err;
+    postLog(L"Connecting to " + w1252(Host) + L" ...");
+    if (!net.connect(err)) { postLog(L"ERROR: " + err + L". Check your internet connection and try again later."); PostMessageW(hWnd, WM_CATALOG, 0, 0); return; }
+    postLog(L"Connected. Reading the download catalog ...");
+    std::vector<CatFolder *> todo{ &Root }; int folders = 0, files = 0;
+    while (!todo.empty()) {
+        CatFolder *f = todo.back(); todo.pop_back();
+        if (!net.folder(*f, err)) { postLog(L"ERROR: " + err); PostMessageW(hWnd, WM_CATALOG, 0, 0); return; }
+        folders++; files += (int) f->files.size();
+        for (auto it = f->kids.rbegin(); it != f->kids.rend(); ++it) todo.push_back(it->get());
+    }
+    net.close();
+    wchar_t b[200]; swprintf(b, 200, L"Catalog: %d packages in %d folders.", files, folders - 1); postLog(b);
+    std::wstring e2;
+    SoundsOk = soundsPkg(Sounds, e2);
+    if (!SoundsOk) postLog(L"Engine sounds: " + e2);
+    Installs = findInstalls(); SoundsMissing = 0;
+    for (auto &d : Installs) { int m = missingSounds(Sounds, d); SoundsMissing += m; postLog(L"Phoenix found: " + d); }
+    PostMessageW(hWnd, WM_CATALOG, 1, 0);
+}
+
+// ================================================================ worker: install
+static bool phoenixRunning() {
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); if (s == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe = { sizeof pe }; bool run = false;
+    for (BOOL ok = Process32FirstW(s, &pe); ok; ok = Process32NextW(s, &pe))
+        if (!_wcsnicmp(pe.szExeFile, L"Simulator", 9) || !_wcsicmp(pe.szExeFile, L"PhoenixRC.exe")) run = true;
+    CloseHandle(s); return run;
+}
+
+struct Xfer { CatItem *it; std::string top; uint32_t tid = 0, got = 0; bool haveTid = false; std::vector<unsigned char> buf; clk::time_point last; int tries = 0, attempt = 1; };
+
+// returns false when everything must stop (disk full); x.attempt = 0 asks for a new download (damaged in transfer)
+static bool installOne(Xfer &x, int &ok, int &skipped, int &failed) {
+    CatItem &it = *x.it; std::wstring name = w1252(it.name);
+    Pkg pkg; std::wstring err;
+    if (!parsePkg(x.buf.data(), x.buf.size(), pkg, err)) {
+        if (x.attempt < 3) { postLog(name + L": damaged in transfer, downloading again"); x.attempt = -x.attempt; return true; }
+        postLog(L"FAILED " + name + L": " + err + L" (3 downloads)"); failed++; return true;
+    }
+    for (auto &f : pkg.files) if (f.loc != 1) { postLog(L"SKIPPED " + name + L": installs into the program folder (not supported)"); skipped++; return true; }
+    bool update = S.status(it) == ST_UPDATE;
+    // model/site packages: one folder per package; if it exists (other variant, installed by hand) -> skip
+    if (!update) {
+        std::set<std::string> units;
+        for (auto &f : pkg.files) {
+            std::vector<std::string> parts; size_t a = 0;
+            while (a <= f.rel.size()) { size_t e = f.rel.find('/', a); if (e == std::string::npos) e = f.rel.size(); parts.push_back(f.rel.substr(a, e - a)); a = e + 1; }
+            size_t depth = 0;
+            if (parts.size() > 2 && lower(parts[0]) == "downloaded" && lower(parts[1]) == "models") depth = 5;
+            if (parts.size() > 2 && lower(parts[0]) == "downloaded" && lower(parts[1]) == "sites") depth = 4;
+            if (depth && parts.size() > depth) { std::string u; for (size_t i = 0; i < depth; i++) u += (i ? "/" : "") + parts[i]; units.insert(u); }
+        }
+        for (auto &u : units) {
+            std::wstring t = safeJoin(S.phx, u);
+            if (!t.empty() && exists(t)) {
+                postLog(L"skipped " + name + L": folder already exists (" + w1252(u.substr(u.find_last_of('/') + 1)) + L")");
+                char v[32]; snprintf(v, 32, "%f", it.version);
+                appendLine(S.skipDat, it.id + "," + v + ",");
+                { std::lock_guard<std::mutex> g(S.mx); S.skipped[lower(it.id)] = it.version; }
+                skipped++; return true;
+            }
+        }
+    }
+    unsigned long long need = 0; for (auto &f : pkg.files) need += f.size;
+    if (freeBytes(S.phx) < 2 * need + (200ull << 20)) { postLog(L"STOPPED: not enough free disk space for " + name + L" (" + fmtBytes(need) + L")"); return false; }
+    // 1) write the whole package into the staging folder, 2) move it into place: a model/site folder in one step
+    //    (so an interrupted installation never leaves half a folder behind), other files one by one
+    delTree(S.stage); makeDirs(S.stage);
+    int wrote = 0, bad = 0;
+    std::vector<std::pair<std::wstring, std::wstring>> moves;   // staged -> target (files)
+    std::map<std::wstring, std::wstring> unitMoves;              // staged unit folder -> target unit folder
+    for (auto &f : pkg.files) {
+        std::wstring t = safeJoin(S.phx, f.rel), st = safeJoin(S.stage, f.rel);
+        if (t.empty() || st.empty()) { bad++; continue; }
+        if (!update && exists(t)) continue;
+        if (!writeFile(st, pkg.payload.data() + f.off, f.size, true)) { bad++; continue; }
+        wrote++;
+        // unit folder of models/sites (Downloaded/Models/<a>/<b>/<folder>, Downloaded/Sites/<a>/<folder>)
+        std::vector<std::string> parts; size_t a = 0;
+        while (a <= f.rel.size()) { size_t e = f.rel.find('/', a); if (e == std::string::npos) e = f.rel.size(); parts.push_back(f.rel.substr(a, e - a)); a = e + 1; }
+        size_t depth = 0;
+        if (parts.size() > 2 && lower(parts[0]) == "downloaded" && lower(parts[1]) == "models") depth = 5;
+        if (parts.size() > 2 && lower(parts[0]) == "downloaded" && lower(parts[1]) == "sites") depth = 4;
+        std::string u; if (depth && parts.size() > depth) for (size_t i = 0; i < depth; i++) u += (i ? "/" : "") + parts[i];
+        std::wstring ut = u.empty() ? L"" : safeJoin(S.phx, u);
+        if (!update && !ut.empty() && !exists(ut)) unitMoves[safeJoin(S.stage, u)] = ut;
+        else moves.push_back({ st, t });
+    }
+    if (bad) { delTree(S.stage); postLog(L"FAILED " + name + L": could not write all files"); failed++; return true; }
+    for (auto &m : unitMoves) if (!moveTo(m.first, m.second, false)) bad++;
+    for (auto &m : moves) if (!moveTo(m.first, m.second, update)) bad++;
+    delTree(S.stage);
+    if (bad) { postLog(L"FAILED " + name + L": could not move all files into place"); failed++; return true; }
+    char v[32]; snprintf(v, 32, "%f", it.version);
+    std::string line = it.id + "," + v + ",";
+    if (!(update ? replaceLine(S.instDat, it.id, line) : appendLine(S.instDat, line))) { postLog(L"FAILED " + name + L": could not write installed.dat"); failed++; return true; }
+    { std::lock_guard<std::mutex> g(S.mx); S.installed[lower(it.id)] = it.version; }
+    ok++;
+    wchar_t b[64]; swprintf(b, 64, L" (%d files)", wrote);
+    postLog((update ? L"updated " : L"installed ") + name + b);
+    return true;
+}
+
+static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool sounds) {
+    int ok = 0, skipped = 0, failed = 0; bool stop = false;
+    unsigned long long total = 0, done = 0; for (auto &s : sel) total += s.first->size;
+    if (sounds) {
+        postLog(L"Installing engine sounds (Windows asks for administrator rights) ...");
+        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring logf = std::wstring(tmp) + L"PhoenixAioInstaller_sounds.log";
+        DeleteFileW(logf.c_str());
+        wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring args = L"/installsounds \"" + logf + L"\"";
+        SHELLEXECUTEINFOW se = { sizeof se }; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"runas"; se.lpFile = exe; se.lpParameters = args.c_str(); se.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&se) || !se.hProcess) postLog(L"Engine sounds: not installed (administrator rights refused).");
+        else {
+            WaitForSingleObject(se.hProcess, INFINITE); CloseHandle(se.hProcess);
+            FILE *f = _wfopen(logf.c_str(), L"r, ccs=UTF-8");
+            if (f) { wchar_t line[1024]; while (fgetws(line, 1024, f)) { size_t n = wcslen(line); while (n && (line[n - 1] == L'\n' || line[n - 1] == L'\r')) line[--n] = 0; postLog(L"Engine sounds: " + std::wstring(line)); } fclose(f); }
+            int before = SoundsMissing;
+            SoundsMissing = 0; for (auto &d : Installs) SoundsMissing += missingSounds(Sounds, d);
+            wchar_t mb[300];
+            if (SoundsMissing == 0) swprintf(mb, 300, L"Engine sounds installed: %d files.\n\nThey are used by the models that need them (for example rickp's cartoon Fokker).", before);
+            else swprintf(mb, 300, L"Engine sounds: %d files could not be installed. See the log below.", SoundsMissing);
+            if (!CliLog) MessageBoxW(hWnd, mb, L"Phoenix RC aio Installer", MB_OK | (SoundsMissing ? MB_ICONWARNING : MB_ICONINFORMATION));
+        }
+    }
+    if (!sel.empty()) {
+        Net net; net.host = Host; net.port = Port; std::wstring err;
+        postLog(L"Connecting to " + w1252(Host) + L" ...");
+        if (!net.connect(err)) { postLog(L"ERROR: " + err); sel.clear(); failed = -1; }
+        size_t next = 0; std::vector<std::unique_ptr<Xfer>> act; int reconnects = 0;
+        auto t0 = clk::now(); unsigned long long speedBytes = 0; auto speedT = clk::now(); double speed = 0; int finished = 0;
+        auto open = [&](Xfer &x) {
+            BitStream q; q.Write((unsigned char) PX_FILE_OPEN); Net::wstr(q, x.it->file); net.send(q); x.last = clk::now(); x.haveTid = false;
+        };
+        auto request = [&](Xfer &x) {
+            BitStream q; q.Write((unsigned char) PX_FILE_DATA); q.Write(x.tid); q.Write(x.got); net.send(q); x.last = clk::now();
+        };
+        while (!stop && (next < sel.size() || !act.empty())) {
+            if (Cancel) { postLog(L"Cancelled."); break; }
+            while (!Cancel && act.size() < PARALLEL && next < sel.size()) {
+                auto x = std::make_unique<Xfer>(); x->it = sel[next].first; x->top = sel[next].second; next++;
+                x->buf.resize(x->it->size); open(*x); act.push_back(std::move(x));
+            }
+            bool lost = false;
+            for (Packet *k = net.p->Receive(); k; net.p->DeallocatePacket(k), k = net.p->Receive()) {
+                unsigned char id = k->data[0];
+                if (id == ID_CONNECTION_LOST || id == ID_DISCONNECTION_NOTIFICATION) { lost = true; continue; }
+                BitStream r(k->data, k->length, false); r.IgnoreBytes(1);
+                if (id == PX_FILE_OPEN) {
+                    std::string path; uint32_t tid; if (!Net::rstr(r, path) || !r.Read(tid)) continue;
+                    for (auto &x : act) if (!x->haveTid && !_stricmp(x->it->file.c_str(), path.c_str())) { x->tid = tid; x->haveTid = true; x->tries = 0; request(*x); break; }
+                } else if (id == PX_FILE_DATA) {
+                    uint32_t tid, off, n, chk, sum = 0; if (!r.Read(tid) || !r.Read(off) || !r.Read(n)) continue;
+                    Xfer *x = nullptr; for (auto &a : act) if (a->haveTid && a->tid == tid) x = a.get();
+                    if (!x || off != x->got || n == 0 || (unsigned long long) off + n > x->buf.size()) continue;
+                    if (!r.ReadAlignedBytes(x->buf.data() + off, n) || !r.Read(chk)) continue;
+                    for (uint32_t i = 0; i < n; i++) sum += x->buf[off + i];
+                    if (sum != chk) continue;          // damaged piece: asked again after the timeout
+                    x->got += n; x->tries = 0; done += n; speedBytes += n;
+                    if (x->got >= x->buf.size()) { BitStream q; q.Write((unsigned char) PX_FILE_DONE); q.Write(x->tid); net.send(q); }
+                    else request(*x);
+                }
+            }
+            // finished downloads -> install (in the order they finish)
+            for (size_t i = 0; i < act.size();) {
+                Xfer &x = *act[i];
+                if (x.haveTid && x.got >= x.buf.size()) {
+                    if (!installOne(x, ok, skipped, failed)) { stop = true; }
+                    if (x.attempt < 0 && !stop && !Cancel) {         // download again
+                        done -= x.got; x.attempt = 1 - x.attempt; x.got = 0; x.tries = 0; open(x); i++;
+                        continue;
+                    }
+                    finished++; act.erase(act.begin() + i);
+                    for (auto &a : act) a->last = clk::now();     // installing took time, not the server
+                } else i++;
+            }
+            auto now = clk::now();
+            for (size_t i = 0; i < act.size();) {
+                Xfer &x = *act[i];
+                if (now - x.last > std::chrono::seconds(x.haveTid ? 15 : 8)) {
+                    if (++x.tries > 6) { postLog(L"FAILED " + w1252(x.it->name) + L": download timed out"); failed++; finished++; act.erase(act.begin() + i); continue; }
+                    if (x.haveTid) request(x); else open(x);
+                }
+                i++;
+            }
+            if (lost) {
+                if (++reconnects > 20) { postLog(L"ERROR: connection lost too often, stopping."); break; }
+                postLog(L"Connection lost, reconnecting ...");
+                if (!net.connect(err)) { postLog(L"ERROR: " + err); break; }
+                for (auto &x : act) open(*x);      // continue where it stopped (new transfer, same offset)
+            }
+            if (now - speedT > std::chrono::seconds(2)) { speed = speedBytes / std::chrono::duration<double>(now - speedT).count(); speedBytes = 0; speedT = now; }
+            static auto lastUi = clk::now();
+            if (now - lastUi > std::chrono::milliseconds(250)) {
+                lastUi = now;
+                wchar_t b[300]; swprintf(b, 300, L"%d of %d packages   %ls of %ls   %ls/s", finished, (int) sel.size(), fmtBytes(done).c_str(), fmtBytes(total).c_str(), fmtBytes((unsigned long long) speed).c_str());
+                if (!CliLog) PostMessageW(hWnd, WM_PROGRESS, total ? (WPARAM) (done * 1000 / total) : 0, (LPARAM) new std::wstring(b));
+            }
+            Sleep(1);
+        }
+        (void) t0;
+    }
+    wchar_t b[300];
+    if (failed < 0) swprintf(b, 300, L"Nothing installed.");
+    else swprintf(b, 300, L"%ls: %d installed, %d skipped, %d failed.%ls", Cancel ? L"Cancelled" : L"Done", ok, skipped, failed,
+                       stop ? L" STOPPED (disk space)." : Cancel ? L" Unfinished downloads were discarded; start again to continue." : L"");
+    postLog(b);
+    if (!CliLog) PostMessageW(hWnd, WM_FINISHED, 0, (LPARAM) new std::wstring(b));
+}
+
+// ================================================================ window
+static void layout() {
+    RECT rc; GetClientRect(hWnd, &rc); int W = rc.right, H = rc.bottom, m = 10;
+    UINT dpi = GetDpiForWindow(hWnd); auto D = [&](int v) { return MulDiv(v, dpi, 96); };
+    HDC dc = GetDC(hWnd); HGDIOBJ of = SelectObject(dc, hFont); TEXTMETRICW tm; GetTextMetricsW(dc, &tm); SelectObject(dc, of); ReleaseDC(hWnd, dc);
+    int fh = tm.tmHeight + tm.tmExternalLeading;
+    m = D(10); int bh = fh + D(14), bw = D(150), ih = 2 * fh + D(6), sh = fh + D(6);
+    int lh = H / 3; if (lh < D(160)) lh = D(160);
+    MoveWindow(hTree, m, m, W - 2 * m, H - 5 * m - bh - ih - lh - sh - D(18), TRUE);
+    int y = H - m - bh - lh - m - sh - D(18) - m - ih;
+    MoveWindow(hInfo, m, y, W - 2 * m, ih, TRUE); y += ih + m;
+    MoveWindow(hProg, m, y, W - 2 * m, D(18), TRUE); y += D(18) + 2;
+    MoveWindow(hStatus, m, y, W - 2 * m, sh, TRUE); y += sh + m / 2;
+    MoveWindow(hLog, m, y, W - 2 * m, lh, TRUE);
+    MoveWindow(hInstall, W - 2 * m - 2 * bw, H - m - bh, bw, bh, TRUE);
+    MoveWindow(hClose, W - m - bw, H - m - bh, bw, bh, TRUE);
+}
+
+static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_CREATE: {
+        hWnd = h;
+        hTree = CreateWindowExW(WS_EX_CLIENTEDGE, WC_TREEVIEWW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | TVS_HASBUTTONS | TVS_HASLINES | TVS_LINESATROOT | TVS_SHOWSELALWAYS, 0, 0, 0, 0, h, (HMENU) 1, nullptr, nullptr);
+        SetWindowLongW(hTree, GWL_STYLE, GetWindowLongW(hTree, GWL_STYLE) | TVS_CHECKBOXES);
+        hInfo = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h, nullptr, nullptr, nullptr);
+        hProg = CreateWindowExW(0, PROGRESS_CLASSW, L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h, nullptr, nullptr, nullptr);
+        SendMessageW(hProg, PBM_SETRANGE32, 0, 1000);
+        hStatus = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h, nullptr, nullptr, nullptr);
+        hLog = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL, 0, 0, 0, 0, h, nullptr, nullptr, nullptr);
+        SendMessageW(hLog, EM_SETLIMITTEXT, 0x7FFFFFFE, 0);   // default limit is only ~30000 characters
+        hInstall = CreateWindowExW(0, L"BUTTON", L"Install selected", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON | WS_DISABLED, 0, 0, 0, 0, h, (HMENU) 2, nullptr, nullptr);
+        hClose = CreateWindowExW(0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 3, nullptr, nullptr);
+        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
+        layout();
+        addLog(L"Phoenix RC aio Installer " PROGRAM_VERSION_W);
+        addLog(L"Installs into " + S.phx);
+        addLog(L"Complete log: " + knownFolder(CSIDL_LOCAL_APPDATA) + L"\\Phoenix RC aio Installer\\install.log");
+        addLog(L"Tick the categories you want and press \"Install selected\". Already installed items are not downloaded again.");
+        Busy = true;
+        std::thread(loadCatalog).detach();
+        return 0;
+    }
+    case WM_SIZE: layout(); return 0;
+    case WM_GETMINMAXINFO: { auto *mm = (MINMAXINFO *) lp; mm->ptMinTrackSize = { 640, 520 }; return 0; }
+    case WM_LOG: { auto *s = (std::wstring *) lp; addLog(*s); delete s; return 0; }
+    case WM_PROGRESS: { auto *s = (std::wstring *) lp; SendMessageW(hProg, PBM_SETPOS, wp, 0); SetWindowTextW(hStatus, s->c_str()); delete s; return 0; }
+    case WM_CATALOG:
+        Busy = false;
+        if (wp) {
+            SendMessageW(hTree, WM_SETREDRAW, FALSE, 0);
+            for (auto &t : Root.kids) addTree(*t, TVI_ROOT, t->name);
+            TVINSERTSTRUCTW ins = {}; ins.hParent = TVI_ROOT; ins.hInsertAfter = TVI_LAST; std::wstring l = soundsLabel();
+            ins.item.mask = TVIF_TEXT | TVIF_PARAM; ins.item.pszText = (LPWSTR) l.c_str(); ins.item.lParam = 0;
+            hSoundsItem = TreeView_InsertItem(hTree, &ins);
+            for (auto &t : Root.kids) TreeView_Expand(hTree, t->h, TVE_EXPAND);
+            SendMessageW(hTree, WM_SETREDRAW, TRUE, 0);
+            addLog(L"Ready.");
+        } else SetWindowTextW(hStatus, L"No catalog - close the program and try again later.");
+        updateInfo();
+        return 0;
+    case WM_FINISHED:
+        Busy = false; Cancel = false;
+        if (lp) { auto *s = (std::wstring *) lp; SetWindowTextW(hStatus, s->c_str()); delete s; }
+        for (auto &t : Root.kids) relabel(*t, t->name);
+        if (hSoundsItem) setLabel(hSoundsItem, soundsLabel());
+        SetWindowTextW(hClose, L"Close"); EnableWindow(hTree, TRUE);
+        updateInfo();
+        return 0;
+    case WM_CHECKCHANGED: {
+        HTREEITEM it = (HTREEITEM) lp;
+        if (it) { InCheck = true; checkChildren(it, isChecked(it)); InCheck = false; }
+        updateInfo();
+        return 0;
+    }
+    case WM_NOTIFY: {
+        auto *nm = (NMHDR *) lp;
+        if (nm->hwndFrom == hTree && nm->code == TVN_ITEMCHANGEDW && !InCheck) {
+            auto *ic = (NMTVITEMCHANGE *) lp;
+            if ((ic->uStateNew ^ ic->uStateOld) & TVIS_STATEIMAGEMASK) PostMessageW(h, WM_CHECKCHANGED, 0, (LPARAM) ic->hItem);
+        }
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == 2 && !Busy) {
+            auto sel = selection(); bool snd = isChecked(hSoundsItem) && SoundsMissing > 0;
+            if (sel.empty() && !snd) return 0;
+            if (!sel.empty()) {
+                while (phoenixRunning())
+                    if (MessageBoxW(h, L"Phoenix RC is running. Please close it first (it keeps its own list of installed items).", L"Phoenix RC aio Installer", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) return 0;
+                double disk = 0; for (auto &s : sel) disk += s.first->size * ratioFor(s.second);
+                if (disk > (double) freeBytes(S.phx) &&
+                    MessageBoxW(h, L"There is probably not enough free disk space for everything you selected.\nInstall anyway? It stops when the disk gets full.",
+                                L"Phoenix RC aio Installer", MB_YESNO | MB_ICONWARNING) != IDYES) return 0;
+            }
+            Busy = true; Cancel = false; EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE); SetWindowTextW(hClose, L"Cancel");
+            std::thread(runInstall, sel, snd).detach();
+        } else if (LOWORD(wp) == 3) {
+            if (Busy && hSoundsItem) { Cancel = true; addLog(L"Cancelling after the current packages ..."); }
+            else DestroyWindow(h);
+        }
+        return 0;
+    case WM_CLOSE:
+        if (Busy && hSoundsItem) { if (MessageBoxW(h, L"Installation is running. Cancel it?", L"Phoenix RC aio Installer", MB_YESNO) == IDYES) Cancel = true; return 0; }
+        DestroyWindow(h); return 0;
+    case WM_DESTROY: PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+
+// ================================================================ test mode without window (for ssh):
+//   /cli <logfile> [catalog folder path, e.g. "Sites>Official"]  -> catalog summary, optionally installs that folder
+static CatFolder *findPath(CatFolder &f, const std::string &path) {
+    if (!_stricmp(f.path.c_str(), path.c_str())) return &f;
+    for (auto &k : f.kids) if (CatFolder *r = findPath(*k, path)) return r;
+    return nullptr;
+}
+static void collectAll(CatFolder &f, std::vector<std::pair<CatItem *, std::string>> &out, const std::string &top) {
+    for (auto &it : f.files) if (S.status(it) != ST_HAVE) out.push_back({ &it, top });
+    for (auto &k : f.kids) collectAll(*k, out, top);
+}
+static int runCli(const wchar_t *logPath, const wchar_t *folder) {
+    CliLog = _wfopen(logPath, L"w, ccs=UTF-8"); if (!CliLog) return 2;
+    postLog(L"Phoenix RC aio Installer " PROGRAM_VERSION_W L" test mode, target " + S.phx);
+    loadCatalog();
+    if (Root.kids.empty()) { fclose(CliLog); return 1; }
+    for (auto &t : Root.kids) {
+        Counts c; countFolder(*t, c, t->name);
+        wchar_t b[300]; swprintf(b, 300, L"  %ls: %d items, %d installed, %d to install, %ls download, ~%ls on disk", w1252(t->name).c_str(), c.all, c.have, c.todo, fmtBytes(c.dl).c_str(), fmtBytes((unsigned long long) c.disk).c_str());
+        postLog(b);
+    }
+    postLog(soundsLabel());
+    int rc = 0;
+    if (folder && *folder) {
+        std::string p; for (const wchar_t *q = folder; *q; q++) p += (char) *q;
+        CatFolder *f = findPath(Root, p);
+        if (!f) { postLog(L"folder not found: " + std::wstring(folder)); rc = 1; }
+        else { std::vector<std::pair<CatItem *, std::string>> sel; collectAll(*f, sel, p.substr(0, p.find('>'))); runInstall(sel, false); }
+    }
+    fclose(CliLog); return rc;
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
+    int argc = 0; wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    for (int i = 1; i < argc; i++) {
+        if (!_wcsicmp(argv[i], L"/installsounds") && i + 1 < argc) return installSoundsElevated(argv[i + 1]);
+        if (!_wcsicmp(argv[i], L"/server") && i + 1 < argc) {
+            std::wstring s = argv[++i]; size_t c = s.find(L':');
+            if (c != std::wstring::npos) { Port = (unsigned short) _wtoi(s.c_str() + c + 1); s.resize(c); }
+            Host.assign(s.begin(), s.end());
+        }
+    }
+    S.docs = knownFolder(CSIDL_PERSONAL);
+    S.phx = S.docs + L"\\PhoenixRC";
+    S.instDat = S.phx + L"\\Downloaded\\installed.dat";
+    std::wstring app = knownFolder(CSIDL_LOCAL_APPDATA) + L"\\Phoenix RC aio Installer";
+    {   // beta builds were called "Phoenix RC Content Installer": keep their skip list and log
+        std::wstring old = knownFolder(CSIDL_LOCAL_APPDATA) + L"\\Phoenix RC Content Installer";
+        if (!exists(app) && exists(old)) MoveFileW(old.c_str(), app.c_str());
+        delTree(knownFolder(CSIDL_PERSONAL) + L"\\PhoenixRC\\~ContentInstaller.tmp");
+    }
+    makeDirs(app); S.skipDat = app + L"\\skipped.txt";
+    S.stage = S.phx + L"\\~AioInstaller.tmp";
+    { WIN32_FILE_ATTRIBUTE_DATA fa; std::wstring lf = app + L"\\install.log";
+      bool big = GetFileAttributesExW(lf.c_str(), GetFileExInfoStandard, &fa) && (fa.nFileSizeHigh || fa.nFileSizeLow > 20u * 1024 * 1024);
+      LogFile = _wfopen(lf.c_str(), big ? L"w, ccs=UTF-8" : L"a, ccs=UTF-8"); }
+    if (LogFile) { SYSTEMTIME t; GetLocalTime(&t); fwprintf(LogFile, L"\n===== %04d-%02d-%02d =====\n", t.wYear, t.wMonth, t.wDay); }
+    delTree(S.stage);      // left over from an interrupted installation
+    readIdList(S.instDat, S.installed); readIdList(S.skipDat, S.skipped);
+
+    for (int i = 1; i < argc; i++) if (!_wcsicmp(argv[i], L"/cli") && i + 1 < argc) return runCli(argv[i + 1], i + 2 < argc ? argv[i + 2] : nullptr);
+    INITCOMMONCONTROLSEX ic = { sizeof ic, ICC_TREEVIEW_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES }; InitCommonControlsEx(&ic);
+    NONCLIENTMETRICSW ncm = { sizeof ncm }; SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
+    hFont = CreateFontIndirectW(&ncm.lfMessageFont);
+    WNDCLASSEXW wc = { sizeof wc }; wc.lpfnWndProc = WndProc; wc.hInstance = inst; wc.lpszClassName = L"PhoenixAioInstaller";
+    wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = (HBRUSH) (COLOR_BTNFACE + 1);
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1)); wc.hIconSm = wc.hIcon;
+    RegisterClassExW(&wc);
+    HWND w = CreateWindowExW(0, wc.lpszClassName, L"Phoenix RC aio Installer " PROGRAM_VERSION_W, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1000, 800, nullptr, nullptr, inst, nullptr);
+    UINT dpi = GetDpiForWindow(w); SetWindowPos(w, nullptr, 0, 0, MulDiv(1000, dpi, 96), MulDiv(800, dpi, 96), SWP_NOMOVE | SWP_NOZORDER);
+    ShowWindow(w, show); UpdateWindow(w);
+    MSG m; while (GetMessageW(&m, nullptr, 0, 0)) { if (!IsDialogMessageW(w, &m)) { TranslateMessage(&m); DispatchMessageW(&m); } }
+    return 0;
+}

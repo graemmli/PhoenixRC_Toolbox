@@ -1,0 +1,12 @@
+# build output
+*.exe
+*.o
+*.zip
+dist/
+
+# built-in engine sounds (release asset only, 170 MB)
+*.pkg
+
+# local German notes and build script (internal build machine)
+LIESMICH.md
+build.sh
