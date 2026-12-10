@@ -85,9 +85,9 @@ Nothing else is sent anywhere.
 ## Virus warnings
 
 The Toolbox is new and not code-signed, it asks for administrator rights, downloads and starts
-installers, and it contains the Emu, which hooks into the simulator. Virus scanners and browsers
-may therefore warn about it. The source code of the Toolbox is in this repository. Windows
-SmartScreen: *More info → Run anyway*.
+installers, and it carries the fix DLL of the Bugfix Patcher, which loads into the simulator.
+Virus scanners and browsers may therefore warn about it until it is better known. The source code
+of the Toolbox is in this repository. Windows SmartScreen: *More info → Run anyway*.
 
 ## Command line
 
