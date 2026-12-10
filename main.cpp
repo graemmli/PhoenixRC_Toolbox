@@ -4,7 +4,7 @@
 // into the Phoenix program folder(s) (needs administrator rights, done by a second, elevated instance).
 //
 //   "Phoenix RC aio Installer.exe" [/server host[:port]]
-//   "Phoenix RC aio Installer.exe" /elevated <logfile> [sounds] [launcher]      (internal, elevated)
+//   "Phoenix RC aio Installer.exe" /elevated <logfile> [sounds] [launcher] [docs=<dir>] [step0=<pkg>] [step1=<pkg>]   (internal, elevated)
 //
 // Rules: existing files are never overwritten (except when the catalog has a newer version of an installed package).
 // A model/site package whose folder already exists is skipped (other variant or installed by hand).
@@ -291,12 +291,62 @@ static int launcherState(const std::wstring &dir) {
     return !_wcsicmp(desc, L"Launcher") ? LA_OLD : LA_OTHER;
 }
 
-// elevated instance: engine sounds and/or launcher into every install, log to file. Exit code = number of errors.
-static int installElevated(const wchar_t *logPath, bool doSounds, bool doLauncher) {
+// ---- program updates, one step at a time (same packages the launcher gets from the download server, D/Program)
+// Phoenix needs at least 5.5.l for the downloads (online minimum); 6.0.i is optional (5.5.l and 6.0.i cannot fly together).
+struct StepFile { const char *name; uint32_t size; const char *md5; const char *from; const char *to; };
+static const StepFile STEPS[2] = {
+    { "PhoenixRC_5.x_to_5.5.l_update.pkg", 19026664, "0e7c37dccbbf2f0be31cc949308eb45c", "5.0.a", "5.5.l" },
+    { "PhoenixRC_5.5.l_to_6.0.i_update.pkg", 64121564, "61228fef691544d89f936cc8c01899c2", "5.5.l", "6.0.i" },
+};
+static const char *MIN_VERSION = "5.5.l";
+static bool needsStep(const std::string &v, int i) { return !v.empty() && v >= STEPS[i].from && v < STEPS[i].to; }   // "5.0.b" < "5.5.l": same format
+static bool readAll(const std::wstring &p, std::vector<unsigned char> &d) {
+    HANDLE f = CreateFileW(longPath(p).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz; GetFileSizeEx(f, &sz); bool ok = sz.QuadPart < (1ll << 31);
+    if (ok) { d.resize((size_t) sz.QuadPart); DWORD r = 0; ok = ReadFile(f, d.data(), (DWORD) d.size(), &r, nullptr) && r == d.size(); }
+    CloseHandle(f); return ok;
+}
+static std::string md5hex(const unsigned char *d, size_t n);
+// writes the package like the launcher does: all files overwritten (location 0/3 program folder, 1 Documents\PhoenixRC),
+// PhoenixRC.ver last - if anything fails the version stays old and the step is offered again.
+static int applyStep(int i, const std::wstring &pkgPath, const std::wstring &phx, std::vector<std::wstring> &inst,
+                     const std::function<void(const std::wstring &)> &L) {
+    const StepFile &st = STEPS[i]; std::wstring tag = L"Update to " + w1252(st.to) + L": ";
+    std::vector<std::wstring> todo; for (auto &d : inst) if (needsStep(readVer(d), i)) todo.push_back(d);
+    if (todo.empty()) return 0;
+    std::vector<unsigned char> raw; Pkg pkg; std::wstring err;
+    if (!readAll(pkgPath, raw) || raw.size() != st.size || md5hex(raw.data(), raw.size()) != st.md5) { L(tag + L"ERROR, package missing or damaged: " + pkgPath); return 1; }
+    if (!parsePkg(raw.data(), raw.size(), pkg, err)) { L(tag + L"ERROR, " + err); return 1; }
+    raw.clear(); raw.shrink_to_fit();
+    int errors = 0; bool docsDone = false;
+    for (auto &dir : todo) {
+        std::string from = readVer(dir); int wrote = 0, bad = 0; const PkgFile *ver = nullptr;
+        auto put = [&](const std::wstring &t, const PkgFile &f) {
+            if (t.empty()) { bad++; return; }
+            SetFileAttributesW(longPath(t).c_str(), FILE_ATTRIBUTE_NORMAL);
+            if (writeFile(t, pkg.payload.data() + f.off, f.size, true)) wrote++; else { bad++; L(L"  could not write " + t); }
+        };
+        for (auto &f : pkg.files) {
+            if (f.loc == 0 || f.loc == 3) { if (!_stricmp(f.rel.c_str(), "PhoenixRC.ver")) { ver = &f; continue; } put(safeJoin(dir, f.rel), f); }
+            else if (f.loc == 1 && !docsDone) put(safeJoin(phx, f.rel), f);
+        }
+        docsDone = true;
+        if (!bad && ver) put(dir + L"\\PhoenixRC.ver", *ver);
+        wchar_t b[600]; swprintf(b, 600, L"%ls%ls: %ls -> %ls, %d files%ls", tag.c_str(), dir.c_str(), w1252(from).c_str(), w1252(readVer(dir)).c_str(), wrote,
+                                 bad ? L", ERRORS (version left unchanged, try again)" : L"");
+        L(b); errors += bad ? 1 : 0;
+    }
+    return errors;
+}
+
+// elevated instance: program update steps, engine sounds and/or launcher into every install, log to file. Exit code = number of errors.
+static int installElevated(const wchar_t *logPath, bool doSounds, bool doLauncher, const std::wstring *stepPkg, const std::wstring &phx) {
     FILE *log = _wfopen(logPath, L"w, ccs=UTF-8");
     auto L = [&](const std::wstring &s) { if (log) { fwprintf(log, L"%ls\n", s.c_str()); fflush(log); } };
     auto inst = findInstalls(); int errors = 0;
     if (inst.empty()) { L(L"ERROR: no Phoenix installation found"); errors++; }
+    for (int i = 0; i < 2; i++) if (!stepPkg[i].empty()) errors += applyStep(i, stepPkg[i], phx, inst, L);
     if (doLauncher) {
         const unsigned char *b; DWORD n;
         if (!launcherRes(b, n)) { L(L"Launcher: ERROR, data missing in the installer"); errors++; }
@@ -511,6 +561,22 @@ static int LauncherOld = 0, LauncherCurrent = 0;
 static std::vector<std::wstring> OldInstalls; static HTREEITEM hAnyItem = nullptr;
 static std::wstring AnyDir;                           // %LOCALAPPDATA%\Phoenix RC aio Installer\ANY_to_5.0.r
 static CatItem AnyItems[6];
+static CatItem StepItems[2]; static HTREEITEM hStepItem[2] = {};
+static std::wstring StepDir;                          // %LOCALAPPDATA%\Phoenix RC aio Installer\Program
+static int stepCount(int i) { int n = 0; for (auto &d : Installs) if (needsStep(readVer(d), i)) n++; return n; }
+static bool belowMin() {   // no Phoenix found, or some Phoenix still too old for the downloads
+    if (Installs.empty() || !OldInstalls.empty()) return true;
+    for (auto &d : Installs) { std::string v = readVer(d); if (v.empty() || v < MIN_VERSION) return true; }
+    return false;
+}
+static std::wstring stepLabel(int i) {
+    wchar_t b[500]; int n = stepCount(i) + (i == 0 ? (int) OldInstalls.size() : 0);
+    if (i == 0) swprintf(b, 500, L"Update Phoenix to 5.5.l   (%d installation(s); download %ls; REQUIRED before downloading models etc. - 5.5.l is the minimum online)",
+                         n, fmtBytes(STEPS[0].size).c_str());
+    else swprintf(b, 500, L"Update Phoenix 5.5.l to 6.0.i   (%d installation(s); download %ls; optional - 5.5.l and 6.0.i cannot fly together online)",
+                  n, fmtBytes(STEPS[1].size).c_str());
+    return b;
+}
 static unsigned long long anyTotal() { unsigned long long t = 0; for (auto &f : ANY_FILES) t += f.size; return t; }
 static std::wstring anyLabel() {
     wchar_t b[400];
@@ -606,7 +672,8 @@ static void updateInfo() {
              isChecked(hLauncherItem) && LauncherOld ? L"  + launcher" : isChecked(hAnyItem) ? L"  + upgrade to 5.0.r" : L"",
              disk > (double) fr ? L"   - NOT ENOUGH FREE SPACE" : L"");
     SetWindowTextW(hInfo, b);
-    EnableWindow(hInstall, !Busy && (!sel.empty() || (isChecked(hSoundsItem) && SoundsMissing) || (isChecked(hLauncherItem) && LauncherOld) || isChecked(hAnyItem)));
+    EnableWindow(hInstall, !Busy && (!sel.empty() || (isChecked(hSoundsItem) && SoundsMissing) || (isChecked(hLauncherItem) && LauncherOld) || isChecked(hAnyItem)
+                                     || isChecked(hStepItem[0]) || isChecked(hStepItem[1])));
 }
 static void checkChildren(HTREEITEM h, bool on) {
     for (HTREEITEM c = TreeView_GetChild(hTree, h); c; c = TreeView_GetNextSibling(hTree, c)) { TreeView_SetCheckState(hTree, c, on); checkChildren(c, on); }
@@ -634,8 +701,8 @@ static void loadCatalog() {
     for (auto &d : Installs) {
         int m = missingSounds(Sounds, d); SoundsMissing += m;
         std::string v = readVer(d);
-        std::wstring hint = v.empty() ? L"" : v < "5.5.l" ? L"  - start Phoenix: the launcher offers the update to 5.5.l" :
-                            v == "5.5.l" ? L"  - the launcher offers the update to 6.0.i (optional; 5.5.l and 6.0.i cannot fly together online)" : L"";
+        std::wstring hint = v.empty() ? L"  - version unknown" : v < MIN_VERSION ? L"  - must be updated to 5.5.l first (offered below)" :
+                            v < "6.0.i" ? L"  - update to 6.0.i offered below (optional)" : L"  - up to date";
         postLog(L"Phoenix " + (v.empty() ? std::wstring(L"?") : w1252(v)) + L" found: " + d + hint);
     }
     countLaunchers();
@@ -746,44 +813,56 @@ static bool fileHasMd5(const std::wstring &p, uint32_t size, const std::string &
     CloseHandle(f); return ok;
 }
 
-static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool sounds, bool launcher, bool any, bool runAny) {
+static void runElevated(bool sounds, bool launcher, const bool *steps) {
+    bool st = steps[0] || steps[1];
+    postLog(std::wstring(L"Installing ") + (st ? L"Phoenix update, " : L"") + (sounds ? L"engine sounds, " : L"") + (launcher ? L"launcher, " : L"") + L"(Windows asks for administrator rights) ...");
+    wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring logf = std::wstring(tmp) + L"PhoenixAioInstaller_elevated.log";
+    DeleteFileW(logf.c_str());
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring args = L"/elevated \"" + logf + L"\"" + (sounds ? L" sounds" : L"") + (launcher ? L" launcher" : L"") + L" \"docs=" + S.phx + L"\"";
+    for (int i = 0; i < 2; i++) if (steps[i]) args += L" \"step" + std::to_wstring(i) + L"=" + StepItems[i].rawTarget + L"\"";
+    std::vector<std::string> verBefore; for (auto &d : Installs) verBefore.push_back(readVer(d));
+    int before = SoundsMissing, oldBefore = LauncherOld;
+    SHELLEXECUTEINFOW se = { sizeof se }; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"runas"; se.lpFile = exe; se.lpParameters = args.c_str(); se.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&se) || !se.hProcess) { postLog(L"Not installed: administrator rights refused."); return; }
+    WaitForSingleObject(se.hProcess, INFINITE); CloseHandle(se.hProcess);
+    FILE *f = _wfopen(logf.c_str(), L"r, ccs=UTF-8");
+    if (f) { wchar_t line[1024]; while (fgetws(line, 1024, f)) { size_t n = wcslen(line); while (n && (line[n - 1] == L'\n' || line[n - 1] == L'\r')) line[--n] = 0; postLog(line); } fclose(f); }
+    Installs = findInstalls();
+    SoundsMissing = 0; for (auto &d : Installs) SoundsMissing += missingSounds(Sounds, d);
+    countLaunchers();
+    std::wstring msg; wchar_t mb[600];
+    if (st) {
+        for (auto &d : Installs) { std::string v = readVer(d); msg += L"Phoenix " + w1252(v) + L": " + d + L"\n"; }
+        for (int i = 0; i < 2; i++) if (steps[i] && stepCount(i) == 0) DeleteFileW(StepItems[i].rawTarget.c_str());   // done everywhere
+        msg += belowMin() ? L"Some Phoenix is still below 5.5.l - see the log.\n\n" : L"\n";
+    }
+    if (sounds) {
+        if (SoundsMissing == 0) swprintf(mb, 600, L"Engine sounds installed: %d files.\nThey are used by the models that need them (for example rickp's cartoon Fokker).\n\n", before);
+        else swprintf(mb, 600, L"Engine sounds: %d files could not be installed. See the log.\n\n", SoundsMissing);
+        msg += mb;
+    }
+    if (launcher) {
+        if (LauncherOld == 0) swprintf(mb, 600, L"Phoenix Launcher updated to 1.2 in %d Phoenix folder(s).\nThe old one is kept as PhoenixRC.exe.orig.", oldBefore);
+        else swprintf(mb, 600, L"Phoenix Launcher: %d folder(s) could not be updated. See the log.", LauncherOld);
+        msg += mb;
+    }
+    if (!CliLog) MessageBoxW(hWnd, msg.c_str(), L"Phoenix RC aio Installer", MB_OK | (SoundsMissing || LauncherOld || (st && belowMin()) ? MB_ICONWARNING : MB_ICONINFORMATION));
+}
+
+static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool sounds, bool launcher, bool any, bool runAny, const bool *stepsIn) {
     int ok = 0, skipped = 0, failed = 0; bool stop = false;
-    if (any) {   // Phoenix 3/4 -> 5.0.r: download what is not yet complete in AnyDir, in front of everything else
+    bool steps[2] = { stepsIn[0], stepsIn[1] };
+    // 1. Phoenix program files first: 3/4 -> 5.0.r files, update packages (kept in %LOCALAPPDATA% until they are used everywhere)
+    std::vector<std::pair<CatItem *, std::string>> pre;
+    if (any) {
         postLog(L"Upgrade to 5.0.r: checking " + AnyDir + L" ...");
-        std::vector<std::pair<CatItem *, std::string>> pre;
         for (auto &it : AnyItems) if (!fileHasMd5(it.rawTarget, it.size, it.md5)) pre.push_back({ &it, "Program" });
-        sel.insert(sel.begin(), pre.begin(), pre.end());
     }
-    unsigned long long total = 0, done = 0; for (auto &s : sel) total += s.first->size;
-    if (sounds || launcher) {
-        postLog(std::wstring(L"Installing ") + (sounds && launcher ? L"engine sounds and launcher" : sounds ? L"engine sounds" : L"launcher") + L" (Windows asks for administrator rights) ...");
-        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring logf = std::wstring(tmp) + L"PhoenixAioInstaller_elevated.log";
-        DeleteFileW(logf.c_str());
-        wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
-        std::wstring args = L"/elevated \"" + logf + L"\"" + (sounds ? L" sounds" : L"") + (launcher ? L" launcher" : L"");
-        SHELLEXECUTEINFOW se = { sizeof se }; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"runas"; se.lpFile = exe; se.lpParameters = args.c_str(); se.nShow = SW_HIDE;
-        if (!ShellExecuteExW(&se) || !se.hProcess) postLog(L"Not installed: administrator rights refused.");
-        else {
-            WaitForSingleObject(se.hProcess, INFINITE); CloseHandle(se.hProcess);
-            FILE *f = _wfopen(logf.c_str(), L"r, ccs=UTF-8");
-            if (f) { wchar_t line[1024]; while (fgetws(line, 1024, f)) { size_t n = wcslen(line); while (n && (line[n - 1] == L'\n' || line[n - 1] == L'\r')) line[--n] = 0; postLog(line); } fclose(f); }
-            int before = SoundsMissing, oldBefore = LauncherOld;
-            SoundsMissing = 0; for (auto &d : Installs) SoundsMissing += missingSounds(Sounds, d);
-            countLaunchers();
-            std::wstring msg; wchar_t mb[300];
-            if (sounds) {
-                if (SoundsMissing == 0) swprintf(mb, 300, L"Engine sounds installed: %d files.\nThey are used by the models that need them (for example rickp's cartoon Fokker).\n\n", before);
-                else swprintf(mb, 300, L"Engine sounds: %d files could not be installed. See the log.\n\n", SoundsMissing);
-                msg += mb;
-            }
-            if (launcher) {
-                if (LauncherOld == 0) swprintf(mb, 300, L"Phoenix Launcher updated to 1.2 in %d Phoenix folder(s).\nThe old one is kept as PhoenixRC.exe.orig.", oldBefore);
-                else swprintf(mb, 300, L"Phoenix Launcher: %d folder(s) could not be updated. See the log.", LauncherOld);
-                msg += mb;
-            }
-            if (!CliLog) MessageBoxW(hWnd, msg.c_str(), L"Phoenix RC aio Installer", MB_OK | (SoundsMissing || LauncherOld ? MB_ICONWARNING : MB_ICONINFORMATION));
-        }
-    }
+    for (int i = 0; i < 2; i++) if (steps[i] && !fileHasMd5(StepItems[i].rawTarget, StepItems[i].size, StepItems[i].md5)) pre.push_back({ &StepItems[i], "Program" });
+    unsigned long long total = 0, done = 0;
+    auto fetch = [&](std::vector<std::pair<CatItem *, std::string>> &sel) {
+    total = 0; done = 0; for (auto &s : sel) total += s.first->size;
     if (!sel.empty()) {
         Net net; net.host = Host; net.port = Port; std::wstring err;
         postLog(L"Connecting to " + w1252(Host) + L" ...");
@@ -865,6 +944,11 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
         }
         (void) t0;
     }
+    };
+    if (!pre.empty()) fetch(pre);
+    for (int i = 0; i < 2; i++) if (steps[i] && !fileHasMd5(StepItems[i].rawTarget, StepItems[i].size, StepItems[i].md5)) {
+        postLog(L"Update to " + w1252(STEPS[i].to) + L": package not complete - start again to continue."); steps[i] = false; if (!stop && !Cancel) failed++;
+    }
     if (any && !stop && !Cancel) {
         bool all = true; for (auto &it : AnyItems) if (!fileHasMd5(it.rawTarget, it.size, it.md5)) { all = false; postLog(L"Upgrade to 5.0.r: missing or damaged " + w1252(it.name)); }
         if (!all) { postLog(L"Upgrade to 5.0.r: not started (files incomplete) - start again to continue the download."); failed++; }
@@ -879,15 +963,27 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
                 auto stillOld = findInstalls(true); Installs = findInstalls();
                 for (auto &d : Installs) { std::string v = readVer(d); if (!v.empty()) postLog(L"Phoenix " + w1252(v) + L" now in " + d); }
                 if (stillOld.size() < OldInstalls.size()) {
-                    postLog(L"Upgrade to 5.0.r done. Start Phoenix: the launcher offers the update to 5.5.l, after that optionally 6.0.i.");
+                    postLog(L"Upgrade to 5.0.r done.");
                     if (stillOld.empty()) delTree(AnyDir);
-                    if (!CliLog) MessageBoxW(hWnd, L"Phoenix has been upgraded to 5.0.r.\n\nNow start Phoenix: the launcher offers the update to 5.5.l. "
-                                              L"After that it offers 6.0.i - that one is optional (5.5.l and 6.0.i cannot fly together online).",
-                                              L"Phoenix RC aio Installer", MB_OK | MB_ICONINFORMATION);
                 } else postLog(L"Upgrade to 5.0.r: the old installation is still there (installer cancelled?). The downloaded files are kept for the next try.");
                 OldInstalls = stillOld; countLaunchers();
             }
         }
+    }
+    // 2. everything that needs administrator rights in one go: update steps (5.5.l, then 6.0.i), launcher, engine sounds
+    if (!stop && !Cancel && (steps[0] || steps[1] || sounds || launcher)) {
+        if (runAny) runElevated(sounds, launcher, steps);
+        else postLog(L"Test mode: elevated part not started.");
+    }
+    // 3. models, schemes, sites ... only when every Phoenix found is at least 5.5.l
+    if (!sel.empty() && !stop && !Cancel) {
+        if (belowMin()) {
+            postLog(Installs.empty() && OldInstalls.empty() ? L"Downloads NOT installed: no Phoenix installation found (needs Phoenix 5.5.l or newer)."
+                                                             : L"Downloads NOT installed: Phoenix must first be updated to at least 5.5.l (tick \"Update Phoenix to 5.5.l\").");
+            for (auto &d : Installs) postLog(L"  Phoenix " + w1252(readVer(d)) + L": " + d);
+            for (auto &d : OldInstalls) postLog(L"  Phoenix 3/4: " + d);
+            if (failed >= 0) failed++;
+        } else fetch(sel);
     }
     wchar_t b[300];
     if (failed < 0) swprintf(b, 300, L"Nothing installed.");
@@ -953,7 +1049,19 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             hSoundsItem = TreeView_InsertItem(hTree, &ins);
             std::wstring l2 = launcherLabel(); ins.item.pszText = (LPWSTR) l2.c_str();
             hLauncherItem = TreeView_InsertItem(hTree, &ins);
-            if (!OldInstalls.empty()) { std::wstring l3 = anyLabel(); ins.item.pszText = (LPWSTR) l3.c_str(); hAnyItem = TreeView_InsertItem(hTree, &ins); }
+            if (!OldInstalls.empty()) { std::wstring l3 = anyLabel(); ins.item.pszText = (LPWSTR) l3.c_str(); hAnyItem = TreeView_InsertItem(hTree, &ins); TreeView_SetCheckState(hTree, hAnyItem, TRUE); }
+            for (int i = 0; i < 2; i++)
+                if (stepCount(i) || (i == 0 && !OldInstalls.empty())) {
+                    std::wstring l4 = stepLabel(i); ins.item.pszText = (LPWSTR) l4.c_str(); ins.hInsertAfter = i == 0 ? TVI_FIRST : hStepItem[0] ? hStepItem[0] : TVI_FIRST;
+                    hStepItem[i] = TreeView_InsertItem(hTree, &ins);
+                    if (i == 0) TreeView_SetCheckState(hTree, hStepItem[i], TRUE);
+                }
+            if (hAnyItem) {   // the 3/4 upgrade belongs on top, before 5.5.l
+                TreeView_DeleteItem(hTree, hAnyItem); std::wstring l3 = anyLabel(); ins.item.pszText = (LPWSTR) l3.c_str(); ins.hInsertAfter = TVI_FIRST;
+                hAnyItem = TreeView_InsertItem(hTree, &ins); TreeView_SetCheckState(hTree, hAnyItem, TRUE);
+            }
+            if (Installs.empty() && OldInstalls.empty()) addLog(L"No Phoenix installation found: models, schemes and sites can only be installed after Phoenix (at least 5.5.l) is installed.");
+            else if (belowMin()) addLog(L"Phoenix is older than 5.5.l: models, schemes and sites can only be installed together with (or after) the update to 5.5.l.");
             for (auto &t : Root.kids) TreeView_Expand(hTree, t->h, TVE_EXPAND);
             SendMessageW(hTree, WM_SETREDRAW, TRUE, 0);
             addLog(L"Ready.");
@@ -967,6 +1075,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (hSoundsItem) setLabel(hSoundsItem, soundsLabel());
         if (hLauncherItem) setLabel(hLauncherItem, launcherLabel());
         if (hAnyItem && OldInstalls.empty()) { TreeView_DeleteItem(hTree, hAnyItem); hAnyItem = nullptr; }
+        for (int i = 0; i < 2; i++) if (hStepItem[i]) {
+            if (stepCount(i) || (i == 0 && !OldInstalls.empty())) setLabel(hStepItem[i], stepLabel(i));
+            else { TreeView_DeleteItem(hTree, hStepItem[i]); hStepItem[i] = nullptr; }
+        }
+        if (!hStepItem[1] && stepCount(1)) {   // reached 5.5.l in this run: now 6.0.i can be chosen
+            TVINSERTSTRUCTW ins = {}; ins.hParent = TVI_ROOT; ins.hInsertAfter = TVI_FIRST; std::wstring l = stepLabel(1);
+            ins.item.mask = TVIF_TEXT | TVIF_PARAM; ins.item.pszText = (LPWSTR) l.c_str(); hStepItem[1] = TreeView_InsertItem(hTree, &ins);
+        }
         SetWindowTextW(hClose, L"Close"); EnableWindow(hTree, TRUE);
         updateInfo();
         return 0;
@@ -987,8 +1103,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_COMMAND:
         if (LOWORD(wp) == 2 && !Busy) {
             auto sel = selection(); bool snd = isChecked(hSoundsItem) && SoundsMissing > 0, lau = isChecked(hLauncherItem) && LauncherOld > 0, any = isChecked(hAnyItem);
-            if (sel.empty() && !snd && !lau && !any) return 0;
-            if (!sel.empty() || lau || any) {
+            static bool steps[2]; steps[0] = isChecked(hStepItem[0]); steps[1] = isChecked(hStepItem[1]);
+            if (sel.empty() && !snd && !lau && !any && !steps[0] && !steps[1]) return 0;
+            if (!sel.empty() && Installs.empty() && OldInstalls.empty()) {
+                MessageBoxW(h, L"No Phoenix RC installation was found on this PC.\n\nModels, schemes and sites need Phoenix 5.5.l or newer. "
+                               L"Please install Phoenix first, then start this installer again.", L"Phoenix RC aio Installer", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
+            if (!sel.empty() && belowMin() && (!steps[0] || (!OldInstalls.empty() && !any))) {
+                MessageBoxW(h, OldInstalls.empty()
+                    ? L"Your Phoenix is older than 5.5.l. Models, schemes and sites need at least 5.5.l.\n\nPlease also tick \"Update Phoenix to 5.5.l\" - it is installed first."
+                    : L"An old Phoenix 3/4 was found. Models, schemes and sites need at least 5.5.l.\n\nPlease also tick \"Upgrade Phoenix 3/4 to 5.0.r\" and \"Update Phoenix to 5.5.l\" - they are installed first.",
+                    L"Phoenix RC aio Installer", MB_OK | MB_ICONINFORMATION);
+                return 0;
+            }
+            if (!sel.empty() || lau || any || steps[0] || steps[1]) {
                 while (phoenixRunning())
                     if (MessageBoxW(h, L"Phoenix RC is running. Please close it first (it keeps its own list of installed items).", L"Phoenix RC aio Installer", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) return 0;
                 double disk = 0; for (auto &s : sel) disk += s.first->size * ratioFor(s.second);
@@ -997,7 +1126,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                                 L"Phoenix RC aio Installer", MB_YESNO | MB_ICONWARNING) != IDYES) return 0;
             }
             Busy = true; Cancel = false; EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE); SetWindowTextW(hClose, L"Cancel");
-            std::thread(runInstall, sel, snd, lau, any, true).detach();
+            std::thread(runInstall, sel, snd, lau, any, true, steps).detach();
         } else if (LOWORD(wp) == 3) {
             if (Busy && hSoundsItem) { Cancel = true; addLog(L"Cancelling after the current packages ..."); }
             else DestroyWindow(h);
@@ -1038,10 +1167,12 @@ static int runCli(const wchar_t *logPath, const wchar_t *folder) {
     int rc = 0;
     if (folder && *folder) {
         std::string p; for (const wchar_t *q = folder; *q; q++) p += (char) *q;
-        CatFolder *f = p == "ANY" ? nullptr : findPath(Root, p);
-        if (p == "ANY") runInstall({}, false, false, true, false);
+        CatFolder *f = p == "ANY" || p == "STEPS" ? nullptr : findPath(Root, p);
+        static const bool noSteps[2] = { false, false }, bothSteps[2] = { true, true };
+        if (p == "ANY") runInstall({}, false, false, true, false, noSteps);
+        else if (p == "STEPS") runInstall({}, false, false, false, false, bothSteps);
         else if (!f) { postLog(L"folder not found: " + std::wstring(folder)); rc = 1; }
-        else { std::vector<std::pair<CatItem *, std::string>> sel; collectAll(*f, sel, p.substr(0, p.find('>'))); runInstall(sel, false, false, false, false); }
+        else { std::vector<std::pair<CatItem *, std::string>> sel; collectAll(*f, sel, p.substr(0, p.find('>'))); runInstall(sel, false, false, false, false, noSteps); }
     }
     fclose(CliLog); return rc;
 }
@@ -1050,9 +1181,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     int argc = 0; wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; i++) {
         if (!_wcsicmp(argv[i], L"/elevated") && i + 1 < argc) {
-            bool snd = false, lau = false;
-            for (int j = i + 2; j < argc; j++) { if (!_wcsicmp(argv[j], L"sounds")) snd = true; if (!_wcsicmp(argv[j], L"launcher")) lau = true; }
-            return installElevated(argv[i + 1], snd, lau);
+            bool snd = false, lau = false; std::wstring step[2], docs = knownFolder(CSIDL_PERSONAL) + L"\\PhoenixRC";
+            for (int j = i + 2; j < argc; j++) {
+                if (!_wcsicmp(argv[j], L"sounds")) snd = true; if (!_wcsicmp(argv[j], L"launcher")) lau = true;
+                if (!_wcsnicmp(argv[j], L"docs=", 5)) docs = argv[j] + 5;
+                if (!_wcsnicmp(argv[j], L"step0=", 6)) step[0] = argv[j] + 6;
+                if (!_wcsnicmp(argv[j], L"step1=", 6)) step[1] = argv[j] + 6;
+            }
+            return installElevated(argv[i + 1], snd, lau, step, docs);
         }
         if (!_wcsicmp(argv[i], L"/server") && i + 1 < argc) {
             std::wstring s = argv[++i]; size_t c = s.find(L':');
@@ -1077,6 +1213,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
         AnyItems[i].file = std::string("Program\\ANY_to_5.0.r\\") + ANY_FILES[i].name;
         AnyItems[i].rawTarget = AnyDir + L"\\" + w1252(ANY_FILES[i].name);
         AnyItems[i].blockCrc = ANY_CRC[i];
+    }
+    StepDir = app + L"\\Program";
+    for (int i = 0; i < 2; i++) {
+        StepItems[i].name = STEPS[i].name; StepItems[i].id = STEPS[i].name; StepItems[i].size = STEPS[i].size; StepItems[i].md5 = STEPS[i].md5;
+        StepItems[i].file = std::string("Program\\") + STEPS[i].name; StepItems[i].rawTarget = StepDir + L"\\" + w1252(STEPS[i].name);
     }
     { WIN32_FILE_ATTRIBUTE_DATA fa; std::wstring lf = app + L"\\install.log";
       bool big = GetFileAttributesExW(lf.c_str(), GetFileExInfoStandard, &fa) && (fa.nFileSizeHigh || fa.nFileSizeLow > 20u * 1024 * 1024);
