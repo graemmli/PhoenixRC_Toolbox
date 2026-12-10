@@ -705,7 +705,7 @@ struct Net {
 };
 
 // ================================================================ GUI state
-enum { WM_LOG = WM_APP + 1, WM_CATALOG, WM_PROGRESS, WM_FINISHED, WM_CHECKCHANGED, WM_RESCANNED, WM_ASK60 };
+enum { WM_LOG = WM_APP + 1, WM_CATALOG, WM_PROGRESS, WM_FINISHED, WM_CHECKCHANGED, WM_RESCANNED, WM_ASK60, WM_BUSYBAR };
 static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hSetupBtn[2], hUninstall, hNoPhoenix, hThanks;
 static const wchar_t *THANKS_URL = L"https://www.rcgroups.com/simulators-172/";
 static const wchar_t *PHOENIX_URL = L"https://www.flugsimulatoren.ch";
@@ -1058,7 +1058,7 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
         Net net; net.host = Host; net.port = Port; std::wstring err;
         postLog(L"Connecting to " + w1252(Host) + L" ...");
         if (!net.connect(err)) { postLog(L"ERROR: " + err); sel.clear(); failed = -1; }
-        size_t next = 0; std::vector<std::unique_ptr<Xfer>> act; int reconnects = 0;
+        size_t next = 0; std::vector<std::unique_ptr<Xfer>> act; int reconnects = 0; bool finishing = false;
         auto t0 = clk::now(); unsigned long long speedBytes = 0; auto speedT = clk::now(); double speed = 0; int finished = 0;
         auto open = [&](Xfer &x) {
             BitStream q; q.Write((unsigned char) PX_FILE_OPEN); Net::wstr(q, x.it->file); net.send(q); x.last = clk::now(); x.haveTid = false;
@@ -1104,6 +1104,10 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
             for (size_t i = 0; i < act.size();) {
                 Xfer &x = *act[i];
                 if (x.haveTid && x.got >= x.buf.size()) {
+                    if (next >= sel.size() && !CliLog) {   // last packages: moving bar until the installer is ready again
+                        if (!finishing) { finishing = true; PostMessageW(hWnd, WM_BUSYBAR, 1, 0); }
+                        PostMessageW(hWnd, WM_PROGRESS, 1000, (LPARAM) new std::wstring(L"Finishing - installing " + w1252(x.it->name) + L" ..."));
+                    }
                     if (!(x.it->rawTarget.empty() ? installOne(x, ok, skipped, failed) : rawDone(x, ok, failed))) { stop = true; }
                     if (x.attempt < 0 && !stop && !Cancel) {         // download again
                         done -= x.got; x.attempt = 1 - x.attempt; x.got = 0; x.tries = 0; x.vpos = 0; x.rewinds = 0; open(x); i++;
@@ -1132,7 +1136,7 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
             static auto lastUi = clk::now();
             if (now - lastUi > std::chrono::milliseconds(250)) {
                 lastUi = now;
-                wchar_t b[300]; swprintf(b, 300, L"%d of %d packages   %ls of %ls   %ls/s", finished, (int) sel.size(), fmtBytes(done).c_str(), fmtBytes(total).c_str(), fmtBytes((unsigned long long) speed).c_str());
+                wchar_t b[300]; swprintf(b, 300, finishing ? L"Finishing - %d of %d packages done, waiting for the last ones (%ls of %ls, %ls/s) ..." : L"%d of %d packages   %ls of %ls   %ls/s", finished, (int) sel.size(), fmtBytes(done).c_str(), fmtBytes(total).c_str(), fmtBytes((unsigned long long) speed).c_str());
                 if (!CliLog) PostMessageW(hWnd, WM_PROGRESS, total ? (WPARAM) (done * 1000 / total) : 0, (LPARAM) new std::wstring(b));
             }
             Sleep(1);
@@ -1504,6 +1508,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SIZE: layout(); return 0;
     case WM_GETMINMAXINFO: { auto *mm = (MINMAXINFO *) lp; mm->ptMinTrackSize = { 640, 520 }; return 0; }
     case WM_LOG: { auto *s = (std::wstring *) lp; addLog(*s); delete s; return 0; }
+    case WM_BUSYBAR: {   // wp 1: moving bar (marquee), 0: normal bar
+        LONG st = GetWindowLongW(hProg, GWL_STYLE);
+        SetWindowLongW(hProg, GWL_STYLE, wp ? st | PBS_MARQUEE : st & ~PBS_MARQUEE);
+        SendMessageW(hProg, PBM_SETMARQUEE, wp ? TRUE : FALSE, 30);
+        if (!wp) SendMessageW(hProg, PBM_SETPOS, 1000, 0);
+        return 0;
+    }
     case WM_PROGRESS: { auto *s = (std::wstring *) lp; SendMessageW(hProg, PBM_SETPOS, wp, 0); SetWindowTextW(hStatus, s->c_str()); delete s; return 0; }
     case WM_CATALOG:
         Busy = false; CatalogOk = wp != 0;
@@ -1549,12 +1560,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_FINISHED:
         Busy = false; Cancel = false;
         if (lp) { auto *s = (std::wstring *) lp; SetWindowTextW(hStatus, s->c_str()); delete s; }
-        SendMessageW(hProg, PBM_SETPOS, 1000, 0);
+        SendMessageW(hWnd, WM_BUSYBAR, 1, 0);        // moving bar while the list is rebuilt
+        UpdateWindow(hWnd);
         {   auto t = std::chrono::steady_clock::now(); SetCursor(LoadCursor(nullptr, IDC_WAIT));
             buildTree();
             long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t).count();
             addLog(L"Ready. List updated (" + std::to_wstring(ms) + L" ms) - you can choose more or close the installer.");
             SetCursor(LoadCursor(nullptr, IDC_ARROW)); }
+        SendMessageW(hWnd, WM_BUSYBAR, 0, 0);
+        {   wchar_t st[400]; GetWindowTextW(hStatus, st, 400);
+            std::wstring t = st; t += L"   -   READY";
+            SetWindowTextW(hStatus, t.c_str());
+            FLASHWINFO fw = { sizeof fw, h, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0 }; FlashWindowEx(&fw);
+            if (t.rfind(L"Done:", 0) == 0 || t.rfind(L"Cancelled:", 0) == 0)
+                MessageBoxW(h, (std::wstring(st) + L"\n\nThe installer is ready again: you can choose more or close it.").c_str(), L"Phoenix RC aio Installer", MB_OK | MB_ICONINFORMATION);
+        }
         SetWindowTextW(hClose, L"Close"); EnableWindow(hTree, TRUE);
         for (HWND b : hSetupBtn) EnableWindow(b, TRUE);
         EnableWindow(hUninstall, TRUE);
