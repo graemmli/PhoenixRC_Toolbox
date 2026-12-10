@@ -27,6 +27,8 @@
 #include <shlobj.h>
 #include <tlhelp32.h>
 #include <zlib.h>
+#include <bcrypt.h>
+#include "any_crc.h"
 
 #include <atomic>
 #include <chrono>
@@ -186,7 +188,19 @@ static bool soundsPkg(Pkg &pkg, std::wstring &err) {
 }
 
 // Phoenix program folders (same search as the BugfixPatcher)
-static bool isPhoenixDir(const std::wstring &d) { return exists(d + L"\\Simulator.exe") && exists(d + L"\\PhoenixRC.exe"); }
+// ScanOld: look for Phoenix 3/4 instead (PhoenixRC.exe is the simulator itself: no Simulator.exe, no PhoenixRC.ver)
+static bool ScanOld = false;
+static bool isPhoenixDir(const std::wstring &d) {
+    if (ScanOld) return exists(d + L"\\PhoenixRC.exe") && !exists(d + L"\\Simulator.exe") && !exists(d + L"\\PhoenixRC.ver");
+    return exists(d + L"\\Simulator.exe") && exists(d + L"\\PhoenixRC.exe");
+}
+static std::string readVer(const std::wstring &dir) {   // "6.0.i" from PhoenixRC.ver (Phoenix 5/6)
+    HANDLE f = CreateFileW((dir + L"\\PhoenixRC.ver").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return "";
+    char b[32] = {}; DWORD r = 0; ReadFile(f, b, sizeof b - 1, &r, nullptr); CloseHandle(f);
+    std::string v(b, r); while (!v.empty() && (v.back() == '\r' || v.back() == '\n' || v.back() == ' ' || v.back() == 0)) v.pop_back();
+    return v;
+}
 static void addInstall(std::vector<std::wstring> &v, std::wstring d) {
     wchar_t full[MAX_PATH]; if (!GetFullPathNameW(d.c_str(), MAX_PATH, full, nullptr)) return;
     d = full; while (d.size() > 3 && (d.back() == L'\\' || d.back() == L'/')) d.pop_back();
@@ -230,8 +244,8 @@ static void fromUninstall(std::vector<std::wstring> &v, HKEY root, REGSAM view) 
     }
     RegCloseKey(k);
 }
-static std::vector<std::wstring> findInstalls() {
-    std::vector<std::wstring> v;
+static std::vector<std::wstring> findInstalls(bool old = false) {
+    std::vector<std::wstring> v; ScanOld = old;
     fromUninstall(v, HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY); fromUninstall(v, HKEY_LOCAL_MACHINE, KEY_WOW64_64KEY); fromUninstall(v, HKEY_CURRENT_USER, 0);
     for (int c : { CSIDL_PROGRAM_FILESX86, CSIDL_PROGRAM_FILES }) { std::wstring pf = knownFolder(c); if (!pf.empty()) scanDirs(v, pf, 2); }
     DWORD drives = GetLogicalDrives();
@@ -241,6 +255,7 @@ static std::vector<std::wstring> findInstalls() {
         if (GetDriveTypeW(root) != DRIVE_FIXED) continue;
         root[2] = 0; scanDirs(v, root, 3);
     }
+    ScanOld = false;
     return v;
 }
 // how many sound files are missing in the given install
@@ -320,7 +335,30 @@ static int installElevated(const wchar_t *logPath, bool doSounds, bool doLaunche
 }
 
 // ================================================================ catalog
-struct CatItem { std::string name, id, file; float version = 0; uint32_t size = 0; };
+struct CatItem { std::string name, id, file; float version = 0; uint32_t size = 0; std::wstring rawTarget; std::string md5; const uint32_t *blockCrc = nullptr; };   // rawTarget: plain file download
+
+// ---- Phoenix 3/4 -> 5.0.r: original ManualInstaller (30.07.2014) + 5 packages, on the server in D/Program/ANY_to_5.0.r (not in the catalog)
+struct AnyFile { const char *name; uint32_t size; const char *md5; };
+static const AnyFile ANY_FILES[] = {
+    { "ManualInstaller.exe", 1862144, "9ed6423b422030d15efd4398cde39ad9" },
+    { "PhoenixRC_ANY_to_5.0.r_update_part1.pkg", 256781043, "adf7efc187bcc6d20367b0a97d414e4f" },
+    { "PhoenixRC_ANY_to_5.0.r_update_part2.pkg", 191638090, "ba84aff10d17d3a97859737bd6fc8386" },
+    { "PhoenixRC_ANY_to_5.0.r_update_part3.pkg", 162900761, "989a12d6d6fbd9cdbca6b69487e05ade" },
+    { "PhoenixRC_ANY_to_5.0.r_update_part4.pkg", 150052467, "b7af61b1f0b961f14ac0b81ecf134643" },
+    { "PhoenixRC_ANY_to_5.0.r_update_part5.pkg", 211865174, "41f5494060bb9ecb309cc13ae6a2391b" },
+};
+static std::string md5hex(const unsigned char *d, size_t n) {
+    BCRYPT_ALG_HANDLE alg = nullptr; BCRYPT_HASH_HANDLE h = nullptr; unsigned char out[16] = {}; std::string r;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_MD5_ALGORITHM, nullptr, 0) == 0) {
+        if (BCryptCreateHash(alg, &h, nullptr, 0, nullptr, 0, 0) == 0) {
+            while (n) { ULONG part = (ULONG) (n > (1u << 30) ? (1u << 30) : n); BCryptHashData(h, (PUCHAR) d, part, 0); d += part; n -= part; }
+            BCryptFinishHash(h, out, 16, 0); BCryptDestroyHash(h);
+            char t[3]; for (unsigned char c : out) { snprintf(t, 3, "%02x", c); r += t; }
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+    }
+    return r;
+}
 struct CatFolder {
     std::string name, path; int top = 0;
     std::vector<CatItem> files; std::vector<std::unique_ptr<CatFolder>> kids;
@@ -470,6 +508,16 @@ static std::string Host = DEFAULT_HOST; static unsigned short Port = DEFAULT_POR
 static Pkg Sounds; static bool SoundsOk = false; static std::vector<std::wstring> Installs; static int SoundsMissing = 0;
 static HTREEITEM hSoundsItem = nullptr, hLauncherItem = nullptr;
 static int LauncherOld = 0, LauncherCurrent = 0;
+static std::vector<std::wstring> OldInstalls; static HTREEITEM hAnyItem = nullptr;
+static std::wstring AnyDir;                           // %LOCALAPPDATA%\Phoenix RC aio Installer\ANY_to_5.0.r
+static CatItem AnyItems[6];
+static unsigned long long anyTotal() { unsigned long long t = 0; for (auto &f : ANY_FILES) t += f.size; return t; }
+static std::wstring anyLabel() {
+    wchar_t b[400];
+    swprintf(b, 400, L"Upgrade Phoenix 3/4 to 5.0.r (original installer)   (%d old installation(s) found; download %ls, then the Phoenix installer starts)",
+             (int) OldInstalls.size(), fmtBytes(anyTotal()).c_str());
+    return b;
+}
 static void countLaunchers() { LauncherOld = LauncherCurrent = 0; for (auto &d : Installs) { int s = launcherState(d); if (s == LA_OLD) LauncherOld++; if (s == LA_CURRENT) LauncherCurrent++; } }
 static std::wstring launcherLabel() {
     wchar_t b[300];
@@ -555,10 +603,10 @@ static void updateInfo() {
     swprintf(b, 600, L"Target: %ls      Free: %ls\r\nSelected: %d packages, download %ls, about %ls on disk%ls%ls",
              S.phx.c_str(), fmtBytes(fr).c_str(), (int) sel.size(), fmtBytes(dl).c_str(), fmtBytes((unsigned long long) disk).c_str(),
              isChecked(hSoundsItem) && SoundsMissing ? (isChecked(hLauncherItem) && LauncherOld ? L"  + engine sounds + launcher" : L"  + engine sounds") :
-             isChecked(hLauncherItem) && LauncherOld ? L"  + launcher" : L"",
+             isChecked(hLauncherItem) && LauncherOld ? L"  + launcher" : isChecked(hAnyItem) ? L"  + upgrade to 5.0.r" : L"",
              disk > (double) fr ? L"   - NOT ENOUGH FREE SPACE" : L"");
     SetWindowTextW(hInfo, b);
-    EnableWindow(hInstall, !Busy && (!sel.empty() || (isChecked(hSoundsItem) && SoundsMissing) || (isChecked(hLauncherItem) && LauncherOld)));
+    EnableWindow(hInstall, !Busy && (!sel.empty() || (isChecked(hSoundsItem) && SoundsMissing) || (isChecked(hLauncherItem) && LauncherOld) || isChecked(hAnyItem)));
 }
 static void checkChildren(HTREEITEM h, bool on) {
     for (HTREEITEM c = TreeView_GetChild(hTree, h); c; c = TreeView_GetNextSibling(hTree, c)) { TreeView_SetCheckState(hTree, c, on); checkChildren(c, on); }
@@ -583,8 +631,16 @@ static void loadCatalog() {
     SoundsOk = soundsPkg(Sounds, e2);
     if (!SoundsOk) postLog(L"Engine sounds: " + e2);
     Installs = findInstalls(); SoundsMissing = 0;
-    for (auto &d : Installs) { int m = missingSounds(Sounds, d); SoundsMissing += m; postLog(L"Phoenix found: " + d); }
+    for (auto &d : Installs) {
+        int m = missingSounds(Sounds, d); SoundsMissing += m;
+        std::string v = readVer(d);
+        std::wstring hint = v.empty() ? L"" : v < "5.5.l" ? L"  - start Phoenix: the launcher offers the update to 5.5.l" :
+                            v == "5.5.l" ? L"  - the launcher offers the update to 6.0.i (optional; 5.5.l and 6.0.i cannot fly together online)" : L"";
+        postLog(L"Phoenix " + (v.empty() ? std::wstring(L"?") : w1252(v)) + L" found: " + d + hint);
+    }
     countLaunchers();
+    OldInstalls = findInstalls(true);
+    for (auto &d : OldInstalls) postLog(L"Phoenix 3/4 found: " + d + L"  - can be upgraded to 5.0.r");
     PostMessageW(hWnd, WM_CATALOG, 1, 0);
 }
 
@@ -597,7 +653,7 @@ static bool phoenixRunning() {
     CloseHandle(s); return run;
 }
 
-struct Xfer { CatItem *it; std::string top; uint32_t tid = 0, got = 0; bool haveTid = false; std::vector<unsigned char> buf; clk::time_point last; int tries = 0, attempt = 1; };
+struct Xfer { CatItem *it; std::string top; uint32_t tid = 0, got = 0; bool haveTid = false; std::vector<unsigned char> buf; clk::time_point last; int tries = 0, attempt = 1, bad = 0; };
 
 // returns false when everything must stop (disk full); x.attempt = 0 asks for a new download (damaged in transfer)
 static bool installOne(Xfer &x, int &ok, int &skipped, int &failed) {
@@ -671,8 +727,33 @@ static bool installOne(Xfer &x, int &ok, int &skipped, int &failed) {
     return true;
 }
 
-static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool sounds, bool launcher) {
+static bool rawDone(Xfer &x, int &ok, int &failed) {
+    CatItem &it = *x.it; std::wstring name = w1252(it.name);
+    if (md5hex(x.buf.data(), x.buf.size()) != it.md5) {
+        if (x.attempt < 3) { postLog(name + L": damaged in transfer, downloading again"); x.attempt = -x.attempt; return true; }
+        postLog(L"FAILED " + name + L": damaged in transfer (3 downloads)"); failed++; return true;
+    }
+    if (freeBytes(it.rawTarget) < x.buf.size() + (200ull << 20)) { postLog(L"STOPPED: not enough free disk space for " + name); return false; }
+    if (!writeFile(it.rawTarget, x.buf.data(), x.buf.size(), true)) { postLog(L"FAILED " + name + L": could not write " + it.rawTarget); failed++; return true; }
+    postLog(L"downloaded " + name + L" (checked)"); ok++;
+    return true;
+}
+static bool fileHasMd5(const std::wstring &p, uint32_t size, const std::string &md5) {
+    HANDLE f = CreateFileW(longPath(p).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz; GetFileSizeEx(f, &sz); bool ok = false;
+    if (sz.QuadPart == size) { std::vector<unsigned char> d(size); DWORD r = 0; ok = ReadFile(f, d.data(), size, &r, nullptr) && r == size && md5hex(d.data(), size) == md5; }
+    CloseHandle(f); return ok;
+}
+
+static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool sounds, bool launcher, bool any, bool runAny) {
     int ok = 0, skipped = 0, failed = 0; bool stop = false;
+    if (any) {   // Phoenix 3/4 -> 5.0.r: download what is not yet complete in AnyDir, in front of everything else
+        postLog(L"Upgrade to 5.0.r: checking " + AnyDir + L" ...");
+        std::vector<std::pair<CatItem *, std::string>> pre;
+        for (auto &it : AnyItems) if (!fileHasMd5(it.rawTarget, it.size, it.md5)) pre.push_back({ &it, "Program" });
+        sel.insert(sel.begin(), pre.begin(), pre.end());
+    }
     unsigned long long total = 0, done = 0; for (auto &s : sel) total += s.first->size;
     if (sounds || launcher) {
         postLog(std::wstring(L"Installing ") + (sounds && launcher ? L"engine sounds and launcher" : sounds ? L"engine sounds" : L"launcher") + L" (Windows asks for administrator rights) ...");
@@ -735,7 +816,11 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
                     if (!x || off != x->got || n == 0 || (unsigned long long) off + n > x->buf.size()) continue;
                     if (!r.ReadAlignedBytes(x->buf.data() + off, n) || !r.Read(chk)) continue;
                     for (uint32_t i = 0; i < n; i++) sum += x->buf[off + i];
-                    if (sum != chk) continue;          // damaged piece: asked again after the timeout
+                    // damaged piece: ask again at once. Known block CRCs (ANY files) also catch swapped bytes the sum misses.
+                    bool bad = sum != chk;
+                    if (!bad && x->it->blockCrc && off % 131072 == 0 && (n == 131072 || off + n == x->buf.size()))
+                        bad = crc32(0, x->buf.data() + off, n) != x->it->blockCrc[off / 131072];
+                    if (bad) { if (++x->bad < 200) request(*x); continue; }   // after 200 bad pieces: timeout path
                     x->got += n; x->tries = 0; done += n; speedBytes += n;
                     if (x->got >= x->buf.size()) { BitStream q; q.Write((unsigned char) PX_FILE_DONE); q.Write(x->tid); net.send(q); }
                     else request(*x);
@@ -745,7 +830,7 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
             for (size_t i = 0; i < act.size();) {
                 Xfer &x = *act[i];
                 if (x.haveTid && x.got >= x.buf.size()) {
-                    if (!installOne(x, ok, skipped, failed)) { stop = true; }
+                    if (!(x.it->rawTarget.empty() ? installOne(x, ok, skipped, failed) : rawDone(x, ok, failed))) { stop = true; }
                     if (x.attempt < 0 && !stop && !Cancel) {         // download again
                         done -= x.got; x.attempt = 1 - x.attempt; x.got = 0; x.tries = 0; open(x); i++;
                         continue;
@@ -779,6 +864,30 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
             Sleep(1);
         }
         (void) t0;
+    }
+    if (any && !stop && !Cancel) {
+        bool all = true; for (auto &it : AnyItems) if (!fileHasMd5(it.rawTarget, it.size, it.md5)) { all = false; postLog(L"Upgrade to 5.0.r: missing or damaged " + w1252(it.name)); }
+        if (!all) { postLog(L"Upgrade to 5.0.r: not started (files incomplete) - start again to continue the download."); failed++; }
+        else if (!runAny) postLog(L"Upgrade to 5.0.r: all files downloaded and checked (test mode: installer not started).");
+        else {
+            postLog(L"Upgrade to 5.0.r: starting the original Phoenix installer (ManualInstaller). Follow its steps ...");
+            std::wstring exe = AnyDir + L"\\ManualInstaller.exe";
+            SHELLEXECUTEINFOW se = { sizeof se }; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"runas"; se.lpFile = exe.c_str(); se.lpDirectory = AnyDir.c_str(); se.nShow = SW_SHOWNORMAL;
+            if (!ShellExecuteExW(&se) || !se.hProcess) { postLog(L"Upgrade to 5.0.r: installer not started (administrator rights refused)."); failed++; }
+            else {
+                WaitForSingleObject(se.hProcess, INFINITE); CloseHandle(se.hProcess);
+                auto stillOld = findInstalls(true); Installs = findInstalls();
+                for (auto &d : Installs) { std::string v = readVer(d); if (!v.empty()) postLog(L"Phoenix " + w1252(v) + L" now in " + d); }
+                if (stillOld.size() < OldInstalls.size()) {
+                    postLog(L"Upgrade to 5.0.r done. Start Phoenix: the launcher offers the update to 5.5.l, after that optionally 6.0.i.");
+                    if (stillOld.empty()) delTree(AnyDir);
+                    if (!CliLog) MessageBoxW(hWnd, L"Phoenix has been upgraded to 5.0.r.\n\nNow start Phoenix: the launcher offers the update to 5.5.l. "
+                                              L"After that it offers 6.0.i - that one is optional (5.5.l and 6.0.i cannot fly together online).",
+                                              L"Phoenix RC aio Installer", MB_OK | MB_ICONINFORMATION);
+                } else postLog(L"Upgrade to 5.0.r: the old installation is still there (installer cancelled?). The downloaded files are kept for the next try.");
+                OldInstalls = stillOld; countLaunchers();
+            }
+        }
     }
     wchar_t b[300];
     if (failed < 0) swprintf(b, 300, L"Nothing installed.");
@@ -844,6 +953,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             hSoundsItem = TreeView_InsertItem(hTree, &ins);
             std::wstring l2 = launcherLabel(); ins.item.pszText = (LPWSTR) l2.c_str();
             hLauncherItem = TreeView_InsertItem(hTree, &ins);
+            if (!OldInstalls.empty()) { std::wstring l3 = anyLabel(); ins.item.pszText = (LPWSTR) l3.c_str(); hAnyItem = TreeView_InsertItem(hTree, &ins); }
             for (auto &t : Root.kids) TreeView_Expand(hTree, t->h, TVE_EXPAND);
             SendMessageW(hTree, WM_SETREDRAW, TRUE, 0);
             addLog(L"Ready.");
@@ -856,6 +966,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         for (auto &t : Root.kids) relabel(*t, t->name);
         if (hSoundsItem) setLabel(hSoundsItem, soundsLabel());
         if (hLauncherItem) setLabel(hLauncherItem, launcherLabel());
+        if (hAnyItem && OldInstalls.empty()) { TreeView_DeleteItem(hTree, hAnyItem); hAnyItem = nullptr; }
         SetWindowTextW(hClose, L"Close"); EnableWindow(hTree, TRUE);
         updateInfo();
         return 0;
@@ -875,9 +986,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_COMMAND:
         if (LOWORD(wp) == 2 && !Busy) {
-            auto sel = selection(); bool snd = isChecked(hSoundsItem) && SoundsMissing > 0, lau = isChecked(hLauncherItem) && LauncherOld > 0;
-            if (sel.empty() && !snd && !lau) return 0;
-            if (!sel.empty() || lau) {
+            auto sel = selection(); bool snd = isChecked(hSoundsItem) && SoundsMissing > 0, lau = isChecked(hLauncherItem) && LauncherOld > 0, any = isChecked(hAnyItem);
+            if (sel.empty() && !snd && !lau && !any) return 0;
+            if (!sel.empty() || lau || any) {
                 while (phoenixRunning())
                     if (MessageBoxW(h, L"Phoenix RC is running. Please close it first (it keeps its own list of installed items).", L"Phoenix RC aio Installer", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) return 0;
                 double disk = 0; for (auto &s : sel) disk += s.first->size * ratioFor(s.second);
@@ -886,7 +997,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                                 L"Phoenix RC aio Installer", MB_YESNO | MB_ICONWARNING) != IDYES) return 0;
             }
             Busy = true; Cancel = false; EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE); SetWindowTextW(hClose, L"Cancel");
-            std::thread(runInstall, sel, snd, lau).detach();
+            std::thread(runInstall, sel, snd, lau, any, true).detach();
         } else if (LOWORD(wp) == 3) {
             if (Busy && hSoundsItem) { Cancel = true; addLog(L"Cancelling after the current packages ..."); }
             else DestroyWindow(h);
@@ -927,9 +1038,10 @@ static int runCli(const wchar_t *logPath, const wchar_t *folder) {
     int rc = 0;
     if (folder && *folder) {
         std::string p; for (const wchar_t *q = folder; *q; q++) p += (char) *q;
-        CatFolder *f = findPath(Root, p);
-        if (!f) { postLog(L"folder not found: " + std::wstring(folder)); rc = 1; }
-        else { std::vector<std::pair<CatItem *, std::string>> sel; collectAll(*f, sel, p.substr(0, p.find('>'))); runInstall(sel, false, false); }
+        CatFolder *f = p == "ANY" ? nullptr : findPath(Root, p);
+        if (p == "ANY") runInstall({}, false, false, true, false);
+        else if (!f) { postLog(L"folder not found: " + std::wstring(folder)); rc = 1; }
+        else { std::vector<std::pair<CatItem *, std::string>> sel; collectAll(*f, sel, p.substr(0, p.find('>'))); runInstall(sel, false, false, false, false); }
     }
     fclose(CliLog); return rc;
 }
@@ -959,6 +1071,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     }
     makeDirs(app); S.skipDat = app + L"\\skipped.txt";
     S.stage = S.phx + L"\\~AioInstaller.tmp";
+    AnyDir = app + L"\\ANY_to_5.0.r";
+    for (int i = 0; i < 6; i++) {
+        AnyItems[i].name = ANY_FILES[i].name; AnyItems[i].id = ANY_FILES[i].name; AnyItems[i].size = ANY_FILES[i].size; AnyItems[i].md5 = ANY_FILES[i].md5;
+        AnyItems[i].file = std::string("Program\\ANY_to_5.0.r\\") + ANY_FILES[i].name;
+        AnyItems[i].rawTarget = AnyDir + L"\\" + w1252(ANY_FILES[i].name);
+        AnyItems[i].blockCrc = ANY_CRC[i];
+    }
     { WIN32_FILE_ATTRIBUTE_DATA fa; std::wstring lf = app + L"\\install.log";
       bool big = GetFileAttributesExW(lf.c_str(), GetFileExInfoStandard, &fa) && (fa.nFileSizeHigh || fa.nFileSizeLow > 20u * 1024 * 1024);
       LogFile = _wfopen(lf.c_str(), big ? L"w, ccs=UTF-8" : L"a, ccs=UTF-8"); }

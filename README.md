@@ -53,8 +53,9 @@ Already installed items are not downloaded again. You can cancel at any time and
   `Documents\PhoenixRC\Downloaded\installed.dat` – so Phoenix shows them as installed.
 - Engine sounds go into `resources\engines\...` and `resources\soundEffects\...` of every Phoenix
   installation found on the PC.
-- The launcher update replaces `PhoenixRC.exe` in Phoenix 5/6 installations with an older launcher
-  (the first original is kept as `PhoenixRC.exe.orig`; rename it back to undo).
+- The launcher update replaces an older launcher `PhoenixRC.exe` in Phoenix 5/6 installations with
+  the newest original launcher 1.2 (the first original is kept as `PhoenixRC.exe.orig`; rename it
+  back to undo).
 - **Existing files are never overwritten.** If a model or site folder already exists (installed
   by hand, or another variant using the same folder), that package is skipped. Skipped packages
   are remembered in `%LOCALAPPDATA%\Phoenix RC aio Installer\skipped.txt`.
@@ -63,6 +64,17 @@ Already installed items are not downloaded again. You can cancel at any time and
 - Every package is first unpacked into a temporary folder and then moved into place in one step,
   so an interrupted installation never leaves half a model behind.
 - Log: `%LOCALAPPDATA%\Phoenix RC aio Installer\install.log`.
+
+## Updating old Phoenix versions
+
+- **Phoenix 3 and 4** cannot reach today's servers. If the installer finds such an installation,
+  it offers *Upgrade Phoenix 3/4 to 5.0.r*: it downloads the developer's original upgrade
+  (ManualInstaller + 5 packages, about 975 MB, every block checked) and starts it. Follow its
+  steps. The files are kept until the upgrade has worked, so an interrupted download continues.
+- **Phoenix 5 and 6** update through the Phoenix launcher, one step at a time:
+  5.0.x – 5.5.k get the update to **5.5.l** first. Once on 5.5.l, the launcher offers **6.0.i**.
+  That second step is optional: 5.5.l and 6.0.i cannot fly together online, so everybody can
+  decide for himself. The installer shows the installed version of every Phoenix it finds.
 
 Nothing is sent anywhere except the normal download requests to the Phoenix download server
 (the same requests the simulator makes).
