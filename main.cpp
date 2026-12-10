@@ -31,6 +31,7 @@
 #include <winhttp.h>
 #include "any_crc.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -314,6 +315,7 @@ static bool readAll(const std::wstring &p, std::vector<unsigned char> &d) {
     CloseHandle(f); return ok;
 }
 static std::string md5hex(const unsigned char *d, size_t n);
+static bool readAll(const std::wstring &p, std::vector<unsigned char> &d);
 // writes the package like the launcher does: all files overwritten (location 0/3 program folder, 1 Documents\PhoenixRC),
 // PhoenixRC.ver last - if anything fails the version stays old and the step is offered again.
 static int applyStep(int i, const std::wstring &pkgPath, const std::wstring &phx, std::vector<std::wstring> &inst,
@@ -344,6 +346,154 @@ static int applyStep(int i, const std::wstring &pkgPath, const std::wstring &phx
         L(b); errors += bad ? 1 : 0;
     }
     return errors;
+}
+
+// ---- uninstall helpers
+static bool isPhoenixName(const wchar_t *n) {
+    if (wcsstr(n, L"aio") || wcsstr(n, L"AIO")) return false;
+    return !_wcsnicmp(n, L"Phoenix R", 9) || !_wcsnicmp(n, L"PhoenixRC", 9) || !_wcsnicmp(n, L"Phoenix Builder", 15);
+}
+static bool underAny(const std::wstring &p, const std::vector<std::wstring> &dirs) {
+    for (auto &d : dirs) if (p.size() > d.size() && !_wcsnicmp(p.c_str(), d.c_str(), d.size()) && (p[d.size()] == L'\\' || p[d.size()] == L'/')) return true;
+    return false;
+}
+// shortcuts (*.lnk) below folder whose target lies in one of dirs -> deleted; empty folders left behind are removed too
+static int removeShortcuts(const std::wstring &folder, const std::vector<std::wstring> &dirs, int depth, const std::function<void(const std::wstring &)> &L) {
+    int n = 0; WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((folder + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        std::wstring name = fd.cFileName, p = folder + L"\\" + name;
+        if (name == L"." || name == L"..") continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (depth > 0 && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+                n += removeShortcuts(p, dirs, depth - 1, L);
+                if (RemoveDirectoryW(p.c_str())) L(L"  removed empty folder " + p);   // only succeeds when empty
+            }
+            continue;
+        }
+        if (name.size() < 5 || _wcsicmp(name.c_str() + name.size() - 4, L".lnk")) continue;
+        IShellLinkW *sl = nullptr; IPersistFile *pf = nullptr; wchar_t target[MAX_PATH] = L"";
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void **) &sl))) {
+            if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void **) &pf))) {
+                if (SUCCEEDED(pf->Load(p.c_str(), STGM_READ))) sl->GetPath(target, MAX_PATH, nullptr, SLGP_RAWPATH);
+                pf->Release();
+            }
+            sl->Release();
+        }
+        wchar_t exp[MAX_PATH] = L""; ExpandEnvironmentStringsW(target, exp, MAX_PATH);
+        if (exp[0] && underAny(exp, dirs) && DeleteFileW(p.c_str())) { L(L"  removed shortcut " + p); n++; }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return n;
+}
+// Phoenix entries under ...\Uninstall (both registry views of root): MSI ones are uninstalled with msiexec first, then the keys go
+// Only entries that point into one of dirs (UninstallString, InstallLocation or DisplayIcon); an entry without any path (pure msiexec)
+// counts by its name.
+static int removeUninstallEntries(HKEY root, bool runMsi, const std::vector<std::wstring> &dirs, const std::function<void(const std::wstring &)> &L) {
+    int n = 0;
+    for (REGSAM view : { (REGSAM) KEY_WOW64_32KEY, (REGSAM) KEY_WOW64_64KEY }) {
+        HKEY k; if (RegOpenKeyExW(root, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall", 0, KEY_READ | KEY_WRITE | view, &k)) continue;
+        std::vector<std::wstring> del; wchar_t sub[256];
+        for (DWORD i = 0;; i++) {
+            DWORD sl = 256; if (RegEnumKeyExW(k, i, sub, &sl, nullptr, nullptr, nullptr, nullptr)) break;
+            HKEY e; if (RegOpenKeyExW(k, sub, 0, KEY_READ | view, &e)) continue;
+            wchar_t name[256] = L"", un[1024] = L"", loc[1024] = L"", icon[1024] = L""; DWORD l1 = sizeof name - 2, l2 = sizeof un - 2, l3 = sizeof loc - 2, l4 = sizeof icon - 2;
+            RegQueryValueExW(e, L"DisplayName", nullptr, nullptr, (BYTE *) name, &l1); RegQueryValueExW(e, L"UninstallString", nullptr, nullptr, (BYTE *) un, &l2);
+            RegQueryValueExW(e, L"InstallLocation", nullptr, nullptr, (BYTE *) loc, &l3); RegQueryValueExW(e, L"DisplayIcon", nullptr, nullptr, (BYTE *) icon, &l4);
+            RegCloseKey(e);
+            if (!isPhoenixName(name)) continue;
+            {
+                std::wstring all = std::wstring(un) + L"|" + loc + L"|" + icon; for (auto &c : all) c = towlower(c == L'/' ? L'\\' : c);
+                bool hasPath = all.find(L":\\") != std::wstring::npos, mine = false;
+                for (auto d : dirs) { for (auto &c : d) c = towlower(c); if (all.find(d) != std::wstring::npos) mine = true; }
+                if (hasPath && !mine) { L(L"  registry: \"" + std::wstring(name) + L"\" belongs to another folder - left alone"); continue; }
+            }
+            std::wstring u = un; for (auto &c : u) c = towlower(c);
+            size_t g = std::wstring(un).find(L'{');
+            if (runMsi && u.find(L"msiexec") != std::wstring::npos && g != std::wstring::npos) {
+                std::wstring guid = std::wstring(un).substr(g, 38), cmd = L"msiexec.exe /x " + guid + L" /qn /norestart";
+                L(L"  Windows Installer: removing \"" + std::wstring(name) + L"\" " + guid + L" ...");
+                STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+                std::vector<wchar_t> c(cmd.begin(), cmd.end()); c.push_back(0);
+                if (CreateProcessW(nullptr, c.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+                    WaitForSingleObject(pi.hProcess, 600000); DWORD rc = 0; GetExitCodeProcess(pi.hProcess, &rc);
+                    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); L(L"  msiexec finished, code " + std::to_wstring(rc));
+                }
+            }
+            del.push_back(sub); L(L"  registry: uninstall entry \"" + std::wstring(name) + L"\"");
+        }
+        for (auto &d : del) if (RegDeleteTreeW(k, d.c_str()) != ERROR_SUCCESS) { L(L"  registry: could not remove " + d); n++; }
+        RegCloseKey(k);
+    }
+    return n;
+}
+static bool safeToDelete(const std::wstring &d) {   // a Phoenix program folder, never a drive or system folder
+    if (d.size() < 8 || std::count(d.begin(), d.end(), L'\\') < 2) return false;
+    for (int c : { CSIDL_PROGRAM_FILESX86, CSIDL_PROGRAM_FILES, CSIDL_WINDOWS, CSIDL_PROFILE }) if (!_wcsicmp(knownFolder(c).c_str(), d.c_str())) return false;
+    return exists(d + L"\\PhoenixRC.exe") || exists(d + L"\\Simulator.exe") || exists(d + L"\\PhoenixBuilder.exe");
+}
+// elevated part of "Uninstall Phoenix": program folders, separate PhoenixBuilder, common shortcuts, registry
+static int uninstallElevated(const wchar_t *logPath, std::vector<std::wstring> dirs) {
+    FILE *log = _wfopen(logPath, L"w, ccs=UTF-8"); int errors = 0;
+    auto L = [&](const std::wstring &s) { if (log) { fwprintf(log, L"%ls\n", s.c_str()); fflush(log); } };
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    std::vector<std::wstring> builders;
+    for (auto &d : dirs) {
+        size_t c = d.find_last_of(L'\\'); if (c != std::wstring::npos && exists(d.substr(0, c) + L"\\PhoenixBuilder\\PhoenixBuilder.exe")) builders.push_back(d.substr(0, c) + L"\\PhoenixBuilder");
+    }
+    for (auto &b : builders) { bool dup = false; for (auto &d : dirs) if (!_wcsicmp(d.c_str(), b.c_str())) dup = true; if (!dup) dirs.push_back(b); }
+    errors += removeUninstallEntries(HKEY_LOCAL_MACHINE, true, dirs, L);   // msiexec first: it removes its own files
+    HKEY sw; if (!RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE", 0, KEY_ALL_ACCESS | KEY_WOW64_32KEY, &sw)) {
+        if (!RegDeleteTreeW(sw, L"PhoenixRC")) { RegDeleteKeyExW(sw, L"PhoenixRC", KEY_WOW64_32KEY, 0); L(L"  registry: HKLM\\SOFTWARE\\PhoenixRC"); }
+        RegCloseKey(sw);
+    }
+    for (auto &d : dirs) {
+        if (!exists(d)) { L(L"Already gone: " + d); continue; }
+        if (!safeToDelete(d)) { L(L"NOT removed (not a Phoenix folder): " + d); errors++; continue; }
+        delTree(d);
+        if (exists(d)) { L(L"Could not remove everything in " + d + L" (a file in use?)"); errors++; } else L(L"Removed " + d);
+    }
+    for (int c : { CSIDL_COMMON_PROGRAMS, CSIDL_COMMON_DESKTOPDIRECTORY }) removeShortcuts(knownFolder(c), dirs, 2, L);
+    CoUninitialize();
+    if (log) fclose(log);
+    return errors;
+}
+// zip writer (deflate) for the settings archive
+static bool zipFolder(const std::wstring &dir, const std::wstring &zip, const std::string &prefix, int &files, std::wstring &err) {
+    HANDLE f = CreateFileW(zip.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) { err = L"cannot create " + zip; return false; }
+    std::string cdir; uint32_t off = 0; files = 0; bool ok = true;
+    auto put = [&](const void *d, size_t n) { DWORD w = 0; if (!WriteFile(f, d, (DWORD) n, &w, nullptr) || w != n) ok = false; off += (uint32_t) n; };
+    auto le = [](std::string &b, uint32_t v, int n) { for (int i = 0; i < n; i++) b += (char) ((v >> (8 * i)) & 0xff); };
+    std::function<void(const std::wstring &, const std::string &)> walk = [&](const std::wstring &d, const std::string &rel) {
+        WIN32_FIND_DATAW fd; HANDLE h = FindFirstFileW(longPath(d + L"\\*").c_str(), &fd); if (h == INVALID_HANDLE_VALUE) return;
+        do {
+            std::wstring n = fd.cFileName; if (n == L"." || n == L"..") continue;
+            char u8[1024]; int k = WideCharToMultiByte(CP_UTF8, 0, n.c_str(), -1, u8, sizeof u8, nullptr, nullptr); if (k <= 0) continue;
+            std::string name = rel + u8;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) { walk(d + L"\\" + n, name + "/"); continue; }
+            std::vector<unsigned char> raw; if (!readAll(d + L"\\" + n, raw)) { ok = false; err = L"cannot read " + d + L"\\" + n; continue; }
+            uLong crc = crc32(0, raw.data(), (uInt) raw.size());
+            std::vector<unsigned char> out(compressBound((uLong) raw.size()) + 64);
+            z_stream zs = {}; deflateInit2(&zs, 6, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
+            zs.next_in = raw.data(); zs.avail_in = (uInt) raw.size(); zs.next_out = out.data(); zs.avail_out = (uInt) out.size();
+            deflate(&zs, Z_FINISH); uint32_t cs = (uint32_t) zs.total_out; deflateEnd(&zs);
+            std::string lh; le(lh, 0x04034b50, 4); le(lh, 20, 2); le(lh, 0x0800, 2); le(lh, 8, 2); le(lh, 0, 4);
+            le(lh, crc, 4); le(lh, cs, 4); le(lh, (uint32_t) raw.size(), 4); le(lh, (uint32_t) name.size(), 2); le(lh, 0, 2); lh += name;
+            std::string ce; le(ce, 0x02014b50, 4); le(ce, 20, 2); le(ce, 20, 2); le(ce, 0x0800, 2); le(ce, 8, 2); le(ce, 0, 4);
+            le(ce, crc, 4); le(ce, cs, 4); le(ce, (uint32_t) raw.size(), 4); le(ce, (uint32_t) name.size(), 2); le(ce, 0, 2); le(ce, 0, 2);
+            le(ce, 0, 2); le(ce, 0, 2); le(ce, 0, 4); le(ce, off, 4); ce += name; cdir += ce;
+            put(lh.data(), lh.size()); put(out.data(), cs); files++;
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    };
+    walk(dir, prefix);
+    uint32_t cdOff = off; put(cdir.data(), cdir.size());
+    std::string e; le(e, 0x06054b50, 4); le(e, 0, 2); le(e, 0, 2); le(e, files, 2); le(e, files, 2); le(e, (uint32_t) cdir.size(), 4); le(e, cdOff, 4); le(e, 0, 2);
+    put(e.data(), e.size()); CloseHandle(f);
+    if (!ok) { DeleteFileW(zip.c_str()); if (err.empty()) err = L"cannot write " + zip; }
+    return ok;
 }
 
 // elevated instance: program update steps, engine sounds and/or launcher into every install, log to file. Exit code = number of errors.
@@ -556,7 +706,7 @@ struct Net {
 
 // ================================================================ GUI state
 enum { WM_LOG = WM_APP + 1, WM_CATALOG, WM_PROGRESS, WM_FINISHED, WM_CHECKCHANGED, WM_RESCANNED, WM_ASK60 };
-static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hSetupBtn[2], hNoPhoenix, hThanks;
+static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hSetupBtn[2], hUninstall, hNoPhoenix, hThanks;
 static const wchar_t *THANKS_URL = L"https://www.rcgroups.com/simulators-172/";
 static const wchar_t *PHOENIX_URL = L"https://www.flugsimulatoren.ch";
 // complete Phoenix installers (original 5.5.k ISO with the updates applied), offered when no Phoenix is installed
@@ -1161,6 +1311,52 @@ static void installPhoenix(int which, bool runSetup = true) {
     if (!CliLog) PostMessageW(hWnd, WM_FINISHED, 0, (LPARAM) new std::wstring(ok ? L"Phoenix installer finished." : L"Phoenix was not installed - see the log."));
 }
 
+// ================================================================ worker: uninstall Phoenix
+static void uninstallPhoenix(bool archive) {
+    bool ok = true; std::wstring err;
+    std::vector<std::wstring> dirs = Installs; for (auto &d : OldInstalls) dirs.push_back(d);
+    {   // also the usual folder when only leftovers of an old version are in it
+        std::wstring pf = knownFolder(CSIDL_PROGRAM_FILESX86) + L"\\PhoenixRC"; bool have = false;
+        for (auto &d : dirs) if (!_wcsicmp(d.c_str(), pf.c_str())) have = true;
+        if (!have && exists(pf + L"\\PhoenixRC.exe")) dirs.push_back(pf);
+    }
+    std::wstring settings = S.phx + L"\\Settings";
+    if (archive && exists(settings)) {
+        SYSTEMTIME t; GetLocalTime(&t); wchar_t nm[100];
+        swprintf(nm, 100, L"\\PhoenixRC_Settings_%04d-%02d-%02d_%02d%02d.zip", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute);
+        std::wstring zip = knownFolder(CSIDL_DESKTOPDIRECTORY) + nm; int n = 0;
+        postLog(L"Archiving the settings to " + zip + L" ...");
+        if (!zipFolder(settings, zip, "Settings/", n, err)) { postLog(L"Uninstall STOPPED, nothing removed: settings archive failed - " + err); ok = false; }
+        else postLog(L"Settings archived: " + std::to_wstring(n) + L" files. To restore: unzip into Documents\\PhoenixRC after installing Phoenix again.");
+    } else if (archive) postLog(L"No settings folder found - nothing to archive.");
+    if (ok) {
+        postLog(L"Removing Phoenix (Windows asks for administrator rights) ...");
+        wchar_t tmp[MAX_PATH]; GetTempPathW(MAX_PATH, tmp); std::wstring logf = std::wstring(tmp) + L"PhoenixAioInstaller_uninstall.log";
+        DeleteFileW(logf.c_str());
+        wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring args = L"/uninstall \"" + logf + L"\""; for (auto &d : dirs) args += L" \"" + d + L"\"";
+        SHELLEXECUTEINFOW se = { sizeof se }; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"runas"; se.lpFile = exe; se.lpParameters = args.c_str(); se.nShow = SW_HIDE;
+        if (!ShellExecuteExW(&se) || !se.hProcess) { postLog(L"Uninstall cancelled: administrator rights refused. Nothing removed."); ok = false; }
+        else {
+            WaitForSingleObject(se.hProcess, INFINITE); CloseHandle(se.hProcess);
+            FILE *f = _wfopen(logf.c_str(), L"r, ccs=UTF-8");
+            if (f) { wchar_t line[1024]; while (fgetws(line, 1024, f)) { size_t n = wcslen(line); while (n && (line[n - 1] == L'\n' || line[n - 1] == L'\r')) line[--n] = 0; postLog(line); } fclose(f); }
+            // the user's own part: documents, roaming data, virtual store, own shortcuts, own uninstall entries
+            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            auto L = [](const std::wstring &s) { postLog(s); };
+            std::vector<std::wstring> userDirs = { S.phx, knownFolder(CSIDL_APPDATA) + L"\\PhoenixRC" };
+            for (auto &d : dirs) { size_t c = d.find(L":\\"); if (c != std::wstring::npos) userDirs.push_back(knownFolder(CSIDL_LOCAL_APPDATA) + L"\\VirtualStore" + d.substr(c + 1)); }
+            for (auto &d : userDirs) if (exists(d)) { delTree(d); postLog(exists(d) ? L"Could not remove everything in " + d : L"Removed " + d); }
+            for (int c : { CSIDL_PROGRAMS, CSIDL_DESKTOPDIRECTORY }) removeShortcuts(knownFolder(c), dirs, 2, L);
+            removeUninstallEntries(HKEY_CURRENT_USER, false, dirs, L);
+            CoUninitialize();
+            DeleteFileW(S.skipDat.c_str()); S.installed.clear(); S.skipped.clear();
+        }
+    }
+    rescan();
+    if (!CliLog) PostMessageW(hWnd, WM_FINISHED, 0, (LPARAM) new std::wstring(ok ? L"Phoenix removed." : L"Phoenix was not removed - see the log."));
+}
+
 // ================================================================ window
 // The tree shows one stage at a time:
 //   no Phoenix found       -> only a hint + button "Download Phoenix RC"
@@ -1190,6 +1386,7 @@ static void buildTree() {
     hSoundsItem = hLauncherItem = hAnyItem = hStepItem[0] = hStepItem[1] = nullptr;
     bool none = Installs.empty() && OldInstalls.empty();
     for (HWND b : hSetupBtn) ShowWindow(b, none ? SW_SHOW : SW_HIDE);
+    ShowWindow(hUninstall, none ? SW_HIDE : SW_SHOW);
     ShowWindow(hNoPhoenix, none ? SW_SHOW : SW_HIDE);   // text with a clickable link instead of the tree
     ShowWindow(hTree, none ? SW_HIDE : SW_SHOW);
     if (none) {
@@ -1235,6 +1432,7 @@ static void layout() {
     int gw = bw + D(30), gx = W - 3 * m - 2 * bw - 2 * gw - m;
     MoveWindow(hSetupBtn[0], gx, H - m - bh, gw, bh, TRUE);
     MoveWindow(hSetupBtn[1], gx + gw + m, H - m - bh, gw, bh, TRUE);
+    MoveWindow(hUninstall, gx + gw + m, H - m - bh, gw, bh, TRUE);
     MoveWindow(hThanks, m, H - m - bh + (bh - fh) / 2, gx - 2 * m, fh + 2, TRUE);
     MoveWindow(hClose, W - m - bw, H - m - bh, bw, bh, TRUE);
 }
@@ -1255,6 +1453,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         hClose = CreateWindowExW(0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 3, nullptr, nullptr);
         hSetupBtn[0] = CreateWindowExW(0, L"BUTTON", L"Install Phoenix 5.5.l", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 4, nullptr, nullptr);
         hSetupBtn[1] = CreateWindowExW(0, L"BUTTON", L"Install Phoenix 6.0.i", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 7, nullptr, nullptr);
+        hUninstall = CreateWindowExW(0, L"BUTTON", L"Uninstall Phoenix...", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 8, nullptr, nullptr);
         hNoPhoenix = CreateWindowExW(0, WC_LINK,
             L"No Phoenix RC installation was found on this PC.\n\n"
             L"Install Phoenix RC first: press \"Install Phoenix 5.5.l\" or \"Install Phoenix 6.0.i\" below. The installer (about 1.5 GB) "
@@ -1264,7 +1463,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 5, nullptr, nullptr);
         hThanks = CreateWindowExW(0, WC_LINK, L"Many thanks to <a href=\"https://www.rcgroups.com/simulators-172/\">www.rcgroups.com</a>",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 6, nullptr, nullptr);
-        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hSetupBtn[0], hSetupBtn[1], hNoPhoenix, hThanks }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
+        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hSetupBtn[0], hSetupBtn[1], hUninstall, hNoPhoenix, hThanks }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
         layout();
         addLog(L"Phoenix RC aio Installer " PROGRAM_VERSION_W);
         addLog(L"Installs into " + S.phx);
@@ -1325,6 +1524,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         buildTree();
         SetWindowTextW(hClose, L"Close"); EnableWindow(hTree, TRUE);
         for (HWND b : hSetupBtn) EnableWindow(b, TRUE);
+        EnableWindow(hUninstall, TRUE);
         updateInfo();
         return 0;
     case WM_CHECKCHANGED: {
@@ -1372,6 +1572,25 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             Busy = true; Cancel = false; EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE); SetWindowTextW(hClose, L"Cancel");
             std::thread(runInstall, sel, snd, lau, any, true, steps).detach();
+        } else if (LOWORD(wp) == 8 && !Busy) {
+            std::wstring list; for (auto &d : Installs) list += L"Phoenix " + w1252(readVer(d)) + L":  " + d + L"\n";
+            for (auto &d : OldInstalls) list += L"Phoenix 3/4:  " + d + L"\n";
+            TASKDIALOG_BUTTON btns[] = {
+                { 101, L"Remove Phoenix, archive my settings\nTransmitter profiles, options and logbook (Documents\\PhoenixRC\\Settings) are saved as a zip on the desktop first." },
+                { 102, L"Remove everything\nNo archive. Program, settings and all downloaded models, schemes and sites are deleted." },
+            };
+            std::wstring content = list + L"\nRemoved: the program folder(s), the separate Phoenix Builder, Documents\\PhoenixRC (settings and all downloads), "
+                                          L"start menu entries and shortcuts, and the uninstall entries in Windows.";
+            TASKDIALOGCONFIG tc = { sizeof tc }; tc.hwndParent = h; tc.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION;
+            tc.dwCommonButtons = TDCBF_CANCEL_BUTTON; tc.pszWindowTitle = L"Phoenix RC aio Installer - uninstall Phoenix"; tc.pszMainIcon = TD_WARNING_ICON;
+            tc.pszMainInstruction = L"Uninstall Phoenix RC?"; tc.pszContent = content.c_str(); tc.cButtons = 2; tc.pButtons = btns; tc.nDefaultButton = IDCANCEL;
+            int pick = 0; if (FAILED(TaskDialogIndirect(&tc, &pick, nullptr, nullptr)) || (pick != 101 && pick != 102)) return 0;
+            while (phoenixRunning())
+                if (MessageBoxW(h, L"Phoenix RC is running. Please close it first.", L"Phoenix RC aio Installer", MB_RETRYCANCEL | MB_ICONWARNING) != IDRETRY) return 0;
+            Busy = true; Cancel = false;
+            EnableWindow(hUninstall, FALSE); EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE);
+            addLog(pick == 101 ? L"Uninstall Phoenix (settings are archived first) ..." : L"Uninstall Phoenix (everything) ...");
+            std::thread(uninstallPhoenix, pick == 101).detach();
         } else if ((LOWORD(wp) == 4 || LOWORD(wp) == 7) && !Busy) {
             int which = LOWORD(wp) == 4 ? 0 : 1;
             Busy = true; Cancel = false;
@@ -1432,6 +1651,11 @@ static int runCli(const wchar_t *logPath, const wchar_t *folder) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
     int argc = 0; wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; i++) {
+        if (!_wcsicmp(argv[i], L"/ziptest") && i + 2 < argc) { int n = 0; std::wstring e; return zipFolder(argv[i + 1], argv[i + 2], "Settings/", n, e) ? 0 : 1; }
+        if (!_wcsicmp(argv[i], L"/uninstall") && i + 1 < argc) {
+            std::vector<std::wstring> dirs; for (int j = i + 2; j < argc; j++) dirs.push_back(argv[j]);
+            return uninstallElevated(argv[i + 1], dirs);
+        }
         if (!_wcsicmp(argv[i], L"/elevated") && i + 1 < argc) {
             bool snd = false, lau = false; std::wstring step[2], docs = knownFolder(CSIDL_PERSONAL) + L"\\PhoenixRC";
             for (int j = i + 2; j < argc; j++) {
