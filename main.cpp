@@ -1088,8 +1088,8 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
             auto now = clk::now();
             for (size_t i = 0; i < act.size();) {
                 Xfer &x = *act[i];
-                if (now - x.last > std::chrono::seconds(x.haveTid ? 15 : 8)) {
-                    if (++x.tries > 6) { postLog(L"FAILED " + w1252(x.it->name) + L": download timed out"); failed++; finished++; act.erase(act.begin() + i); continue; }
+                if (now - x.last > std::chrono::seconds(x.haveTid ? 4 : 6)) {   // a lost reply (UDP) is asked again quickly; duplicates are ignored (offset check)
+                    if (++x.tries > 15) { /* about a minute without any data */ postLog(L"FAILED " + w1252(x.it->name) + L": download timed out"); failed++; finished++; act.erase(act.begin() + i); continue; }
                     if (x.haveTid) request(x); else open(x);
                 }
                 i++;
