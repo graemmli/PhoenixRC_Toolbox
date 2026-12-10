@@ -28,6 +28,7 @@
 #include <tlhelp32.h>
 #include <zlib.h>
 #include <bcrypt.h>
+#include <winhttp.h>
 #include "any_crc.h"
 
 #include <atomic>
@@ -550,9 +551,16 @@ struct Net {
 
 // ================================================================ GUI state
 enum { WM_LOG = WM_APP + 1, WM_CATALOG, WM_PROGRESS, WM_FINISHED, WM_CHECKCHANGED, WM_RESCANNED, WM_ASK60 };
-static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hGetPhoenix, hNoPhoenix, hThanks;
+static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hSetupBtn[2], hNoPhoenix, hThanks;
 static const wchar_t *THANKS_URL = L"https://www.rcgroups.com/simulators-172/";
 static const wchar_t *PHOENIX_URL = L"https://www.flugsimulatoren.ch";
+// complete Phoenix installers (original 5.5.k ISO with the updates applied), offered when no Phoenix is installed
+struct SetupZip { const wchar_t *ver, *host, *path, *folder; };
+static const SetupZip SETUPS[2] = {
+    { L"5.5.l", L"www.flugsimulatoren.ch", L"/Files/PhoenixRC_5.5.l_Installation.zip", L"PhoenixRC_5.5.l" },
+    { L"6.0.i", L"www.flugsimulatoren.ch", L"/Files/PhoenixRC_6.0.i_Installation.zip", L"PhoenixRC_6.0.i" },
+};
+static std::wstring SetupDir;   // %LOCALAPPDATA%\Phoenix RC aio Installer\PhoenixSetup
 static bool CatalogOk = false;
 static HFONT hFont;
 static CatFolder Root;
@@ -1005,6 +1013,149 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
     if (!CliLog) PostMessageW(hWnd, WM_FINISHED, 0, (LPARAM) new std::wstring(b));
 }
 
+// ================================================================ worker: install Phoenix itself (no Phoenix found)
+static void progress(unsigned long long done, unsigned long long total, const std::wstring &what) {
+    static auto last = std::chrono::steady_clock::now();
+    auto now = std::chrono::steady_clock::now();
+    if (done < total && now - last < std::chrono::milliseconds(250)) return;
+    last = now;
+    if (!CliLog) PostMessageW(hWnd, WM_PROGRESS, total ? (WPARAM) (done * 1000 / total) : 0,
+                              (LPARAM) new std::wstring(what + L"   " + fmtBytes(done) + L" of " + fmtBytes(total)));
+}
+// HTTPS GET into a file, with progress and cancel
+static bool httpDownload(const SetupZip &z, const std::wstring &file, std::wstring &err) {
+    HINTERNET ses = WinHttpOpen(L"Phoenix RC aio Installer", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) ses = WinHttpOpen(L"Phoenix RC aio Installer", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET con = ses ? WinHttpConnect(ses, z.host, INTERNET_DEFAULT_HTTPS_PORT, 0) : nullptr;
+    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", z.path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+    bool ok = false; HANDLE f = INVALID_HANDLE_VALUE;
+    auto done = [&](const std::wstring &e) { err = e; };
+    if (!req || !WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || !WinHttpReceiveResponse(req, nullptr)) {
+        wchar_t b[100]; swprintf(b, 100, L"cannot reach %ls (error %lu)", z.host, GetLastError()); done(b);
+    } else {
+        DWORD status = 0, sl = sizeof status;
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sl, WINHTTP_NO_HEADER_INDEX);
+        wchar_t lenTxt[32] = L"0"; DWORD ll = sizeof lenTxt;
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, lenTxt, &ll, WINHTTP_NO_HEADER_INDEX);
+        unsigned long long total = _wcstoui64(lenTxt, nullptr, 10), got = 0;
+        if (status != 200) { wchar_t b[100]; swprintf(b, 100, L"server answered %lu", status); done(b); }
+        else if (total && freeBytes(file) < total * 3 + (4ull << 30)) done(L"not enough free disk space (needs about " + fmtBytes(total * 3 + (4ull << 30)) + L")");
+        else if ((f = CreateFileW(longPath(file).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)) == INVALID_HANDLE_VALUE) done(L"cannot write " + file);
+        else {
+            std::vector<char> buf(1 << 20); ok = true;
+            for (;;) {
+                if (Cancel) { ok = false; done(L"cancelled"); break; }
+                DWORD n = 0;
+                if (!WinHttpReadData(req, buf.data(), (DWORD) buf.size(), &n)) { ok = false; done(L"download interrupted"); break; }
+                if (n == 0) break;
+                DWORD w = 0; if (!WriteFile(f, buf.data(), n, &w, nullptr) || w != n) { ok = false; done(L"cannot write " + file); break; }
+                got += n; progress(got, total, std::wstring(L"Downloading Phoenix ") + z.ver);
+            }
+            if (ok && total && got != total) { ok = false; done(L"download incomplete"); }
+            CloseHandle(f);
+        }
+    }
+    if (req) WinHttpCloseHandle(req); if (con) WinHttpCloseHandle(con); if (ses) WinHttpCloseHandle(ses);
+    return ok;
+}
+// minimal zip reader (stored/deflate, no zip64): extracts everything below dir, checks every CRC
+static bool unzipAll(const std::wstring &zip, const std::wstring &dir, std::wstring &err) {
+    HANDLE f = CreateFileW(longPath(zip).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) { err = L"cannot open " + zip; return false; }
+    auto readAt = [&](unsigned long long off, void *b, DWORD n) {
+        LARGE_INTEGER li; li.QuadPart = (LONGLONG) off; DWORD r = 0;
+        return SetFilePointerEx(f, li, nullptr, FILE_BEGIN) && ReadFile(f, b, n, &r, nullptr) && r == n;
+    };
+    LARGE_INTEGER sz; GetFileSizeEx(f, &sz); unsigned long long size = (unsigned long long) sz.QuadPart;
+    std::vector<unsigned char> tail((size_t) (size < 70000 ? size : 70000));
+    bool ok = readAt(size - tail.size(), tail.data(), (DWORD) tail.size());
+    long eocd = -1; for (long i = (long) tail.size() - 22; ok && i >= 0; i--) if (!memcmp(&tail[i], "PK\x05\x06", 4)) { eocd = i; break; }
+    if (eocd < 0) { CloseHandle(f); err = L"not a zip file"; return false; }
+    auto u16 = [](const unsigned char *p) { return (unsigned) (p[0] | (p[1] << 8)); };
+    auto u32 = [](const unsigned char *p) { return (uint32_t) (p[0] | (p[1] << 8) | (p[2] << 16) | ((uint32_t) p[3] << 24)); };
+    unsigned count = u16(&tail[eocd + 10]); uint32_t cdSize = u32(&tail[eocd + 12]), cdOff = u32(&tail[eocd + 16]);
+    std::vector<unsigned char> cd(cdSize);
+    if (!readAt(cdOff, cd.data(), cdSize)) { CloseHandle(f); err = L"zip directory damaged"; return false; }
+    unsigned long long totalOut = 0, doneOut = 0;
+    for (size_t p = 0, i = 0; i < count && p + 46 <= cd.size(); i++) { totalOut += u32(&cd[p + 24]); p += 46 + u16(&cd[p + 28]) + u16(&cd[p + 30]) + u16(&cd[p + 32]); }
+    std::vector<unsigned char> in, out;
+    for (size_t p = 0, i = 0; i < count; i++) {
+        if (Cancel) { err = L"cancelled"; ok = false; break; }
+        if (p + 46 > cd.size() || u32(&cd[p]) != 0x02014b50) { err = L"zip directory damaged"; ok = false; break; }
+        unsigned method = u16(&cd[p + 10]); uint32_t crc = u32(&cd[p + 16]), csize = u32(&cd[p + 20]), usize = u32(&cd[p + 24]);
+        unsigned nlen = u16(&cd[p + 28]), elen = u16(&cd[p + 30]), clen = u16(&cd[p + 32]); uint32_t loff = u32(&cd[p + 42]);
+        std::string name((const char *) &cd[p + 46], nlen); p += 46 + nlen + elen + clen;
+        for (char &c : name) if (c == '\\') c = '/';
+        bool isDir = !name.empty() && name.back() == '/';
+        if (isDir) name.pop_back();
+        std::wstring target = name.empty() ? dir : safeJoin(dir, name);
+        if (target.empty()) { err = L"unsafe path in zip: " + w1252(name); ok = false; break; }
+        if (isDir) { makeDirs(target); continue; }
+        unsigned char lh[30];
+        if (!readAt(loff, lh, 30) || u32(lh) != 0x04034b50) { err = L"zip damaged at " + w1252(name); ok = false; break; }
+        in.resize(csize); out.resize(usize);
+        if (csize && !readAt(loff + 30 + u16(lh + 26) + u16(lh + 28), in.data(), csize)) { err = L"zip damaged at " + w1252(name); ok = false; break; }
+        if (method == 0) { if (csize != usize) { err = L"zip damaged at " + w1252(name); ok = false; break; } out = in; }
+        else if (method == 8) {
+            z_stream zs = {}; inflateInit2(&zs, -15);
+            zs.next_in = in.data(); zs.avail_in = csize; zs.next_out = out.data(); zs.avail_out = usize;
+            int r = inflate(&zs, Z_FINISH); inflateEnd(&zs);
+            if (r != Z_STREAM_END || zs.total_out != usize) { err = L"zip damaged at " + w1252(name); ok = false; break; }
+        } else { err = L"unsupported zip compression"; ok = false; break; }
+        if (crc32(0, out.data(), usize) != crc) { err = L"damaged file in the download: " + w1252(name); ok = false; break; }
+        if (!writeFile(target, out.data(), usize, true)) { err = L"cannot write " + target; ok = false; break; }
+        doneOut += usize; progress(doneOut, totalOut, L"Unpacking");
+    }
+    CloseHandle(f);
+    return ok;
+}
+static bool runningFrom(const std::wstring &dir) {   // any process started from below dir (setup.exe and its helpers)
+    HANDLE s = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); if (s == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe = { sizeof pe }; bool run = false;
+    for (BOOL ok = Process32FirstW(s, &pe); ok && !run; ok = Process32NextW(s, &pe)) {
+        HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID); if (!h) continue;
+        wchar_t path[MAX_PATH * 2]; DWORD n = MAX_PATH * 2;
+        if (QueryFullProcessImageNameW(h, 0, path, &n) && !_wcsnicmp(path, dir.c_str(), dir.size())) run = true;
+        CloseHandle(h);
+    }
+    CloseHandle(s); return run;
+}
+static void rescan();
+static void installPhoenix(int which, bool runSetup = true) {
+    const SetupZip &z = SETUPS[which];
+    std::wstring zip = SetupDir + L"\\" + z.folder + L".zip", err; bool ok = false;
+    delTree(SetupDir); makeDirs(SetupDir);
+    postLog(std::wstring(L"Downloading Phoenix ") + z.ver + L" from https://" + z.host + z.path + L" ...");
+    if (!httpDownload(z, zip, err)) postLog(L"Phoenix " + std::wstring(z.ver) + L" NOT installed: " + err);
+    else {
+        postLog(L"Download complete. Unpacking (every file is checked) ...");
+        if (!unzipAll(zip, SetupDir, err)) postLog(L"Phoenix " + std::wstring(z.ver) + L" NOT installed: " + err);
+        else {
+            DeleteFileW(longPath(zip).c_str());
+            if (!runSetup) {   // test mode: report what was unpacked
+                std::wstring ver = SetupDir + L"\\" + z.folder + L"\\files\\#INSTALL";
+                postLog(L"Test mode: unpacked, setup.exe " + std::wstring(exists(SetupDir + L"\\" + z.folder + L"\\setup.exe") ? L"found" : L"MISSING") +
+                        L", PhoenixRC.ver = " + w1252(readVer(ver)) + L" (not started)");
+                delTree(SetupDir); return;
+            }
+            std::wstring exe = SetupDir + L"\\" + z.folder + L"\\setup.exe", wd = SetupDir + L"\\" + z.folder;
+            postLog(L"Starting the Phoenix installer. Follow its steps (the text says V5.5 - it installs " + std::wstring(z.ver) + L") ...");
+            if (!CliLog) PostMessageW(hWnd, WM_PROGRESS, 1000, (LPARAM) new std::wstring(L"Phoenix installer running - follow its steps ..."));
+            SHELLEXECUTEINFOW se = { sizeof se }; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"runas"; se.lpFile = exe.c_str(); se.lpDirectory = wd.c_str(); se.nShow = SW_SHOWNORMAL;
+            if (!ShellExecuteExW(&se) || !se.hProcess) postLog(L"Phoenix installer not started (administrator rights refused?).");
+            else {
+                WaitForSingleObject(se.hProcess, INFINITE); CloseHandle(se.hProcess);
+                while (runningFrom(SetupDir)) Sleep(1000);   // helpers started by setup.exe
+                ok = true;
+            }
+        }
+    }
+    delTree(SetupDir);
+    if (ok) postLog(L"Phoenix installer finished. Looking for Phoenix again ...");
+    rescan();
+    if (!CliLog) PostMessageW(hWnd, WM_FINISHED, 0, (LPARAM) new std::wstring(ok ? L"Phoenix installer finished." : L"Phoenix was not installed - see the log."));
+}
+
 // ================================================================ window
 // The tree shows one stage at a time:
 //   no Phoenix found       -> only a hint + button "Download Phoenix RC"
@@ -1033,7 +1184,7 @@ static void buildTree() {
     for (auto &t : Root.kids) clearHandles(*t);
     hSoundsItem = hLauncherItem = hAnyItem = hStepItem[0] = hStepItem[1] = nullptr;
     bool none = Installs.empty() && OldInstalls.empty();
-    ShowWindow(hGetPhoenix, none ? SW_SHOW : SW_HIDE);
+    for (HWND b : hSetupBtn) ShowWindow(b, none ? SW_SHOW : SW_HIDE);
     ShowWindow(hNoPhoenix, none ? SW_SHOW : SW_HIDE);   // text with a clickable link instead of the tree
     ShowWindow(hTree, none ? SW_HIDE : SW_SHOW);
     if (none) {
@@ -1055,7 +1206,7 @@ static void buildTree() {
     SendMessageW(hTree, WM_SETREDRAW, TRUE, 0); InvalidateRect(hTree, nullptr, TRUE);
     InCheck = false;
 }
-static void rescan() {   // after the user installed Phoenix (window activated again)
+static void rescan() {   // after the user installed Phoenix (window activated again, or our own setup run)
     auto inst = findInstalls(); auto old = findInstalls(true);
     PostMessageW(hWnd, WM_RESCANNED, 0, (LPARAM) new std::pair<std::vector<std::wstring>, std::vector<std::wstring>>(inst, old));
 }
@@ -1076,8 +1227,9 @@ static void layout() {
     RECT tr; GetWindowRect(hTree, &tr); MapWindowPoints(nullptr, hWnd, (POINT *) &tr, 2);
     MoveWindow(hNoPhoenix, tr.left + D(12), tr.top + D(12), tr.right - tr.left - D(24), tr.bottom - tr.top - D(24), TRUE);
     MoveWindow(hInstall, W - 2 * m - 2 * bw, H - m - bh, bw, bh, TRUE);
-    int gw = bw + D(60), gx = W - 3 * m - 2 * bw - gw;
-    MoveWindow(hGetPhoenix, gx, H - m - bh, gw, bh, TRUE);
+    int gw = bw + D(30), gx = W - 3 * m - 2 * bw - 2 * gw - m;
+    MoveWindow(hSetupBtn[0], gx, H - m - bh, gw, bh, TRUE);
+    MoveWindow(hSetupBtn[1], gx + gw + m, H - m - bh, gw, bh, TRUE);
     MoveWindow(hThanks, m, H - m - bh + (bh - fh) / 2, gx - 2 * m, fh + 2, TRUE);
     MoveWindow(hClose, W - m - bw, H - m - bh, bw, bh, TRUE);
 }
@@ -1096,16 +1248,18 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(hLog, EM_SETLIMITTEXT, 0x7FFFFFFE, 0);   // default limit is only ~30000 characters
         hInstall = CreateWindowExW(0, L"BUTTON", L"Install selected", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON | WS_DISABLED, 0, 0, 0, 0, h, (HMENU) 2, nullptr, nullptr);
         hClose = CreateWindowExW(0, L"BUTTON", L"Close", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 3, nullptr, nullptr);
-        hGetPhoenix = CreateWindowExW(0, L"BUTTON", L"Download Phoenix RC", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 4, nullptr, nullptr);
+        hSetupBtn[0] = CreateWindowExW(0, L"BUTTON", L"Install Phoenix 5.5.l", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 4, nullptr, nullptr);
+        hSetupBtn[1] = CreateWindowExW(0, L"BUTTON", L"Install Phoenix 6.0.i", WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 7, nullptr, nullptr);
         hNoPhoenix = CreateWindowExW(0, WC_LINK,
             L"No Phoenix RC installation was found on this PC.\n\n"
-            L"Install Phoenix RC first. Download it from <a href=\"https://www.flugsimulatoren.ch\">www.flugsimulatoren.ch</a> "
-            L"(or press \"Download Phoenix RC\" below).\n\n"
-            L"Then come back to this window: the installer looks for Phoenix again and offers the updates and the downloads.",
+            L"Install Phoenix RC first: press \"Install Phoenix 5.5.l\" or \"Install Phoenix 6.0.i\" below. The installer (about 1.5 GB) "
+            L"is downloaded from <a href=\"https://www.flugsimulatoren.ch/Files/\">www.flugsimulatoren.ch</a> and started.\n\n"
+            L"5.5.l or 6.0.i? Both work online, but 5.5.l and 6.0.i cannot fly together in one session. 5.5.l can be updated to 6.0.i later.\n\n"
+            L"After the Phoenix installation this window offers the models, schemes, sites and engine sounds.",
             WS_CHILD | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 5, nullptr, nullptr);
         hThanks = CreateWindowExW(0, WC_LINK, L"Many thanks to <a href=\"https://www.rcgroups.com/simulators-172/\">www.rcgroups.com</a>",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 0, 0, h, (HMENU) 6, nullptr, nullptr);
-        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hGetPhoenix, hNoPhoenix, hThanks }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
+        for (HWND c : { hTree, hInfo, hProg, hStatus, hLog, hInstall, hClose, hSetupBtn[0], hSetupBtn[1], hNoPhoenix, hThanks }) SendMessageW(c, WM_SETFONT, (WPARAM) hFont, TRUE);
         layout();
         addLog(L"Phoenix RC aio Installer " PROGRAM_VERSION_W);
         addLog(L"Installs into " + S.phx);
@@ -1158,13 +1312,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_ACTIVATEAPP:
-        if (wp && !Busy && hSoundsItem == nullptr && Installs.empty() && OldInstalls.empty() && IsWindowVisible(hGetPhoenix)) { Busy = true; std::thread(rescan).detach(); }
+        if (wp && !Busy && hSoundsItem == nullptr && Installs.empty() && OldInstalls.empty() && IsWindowVisible(hSetupBtn[0])) { Busy = true; std::thread(rescan).detach(); }
         return 0;
     case WM_FINISHED:
         Busy = false; Cancel = false;
         if (lp) { auto *s = (std::wstring *) lp; SetWindowTextW(hStatus, s->c_str()); delete s; }
         buildTree();
         SetWindowTextW(hClose, L"Close"); EnableWindow(hTree, TRUE);
+        for (HWND b : hSetupBtn) EnableWindow(b, TRUE);
         updateInfo();
         return 0;
     case WM_CHECKCHANGED: {
@@ -1212,9 +1367,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
             Busy = true; Cancel = false; EnableWindow(hInstall, FALSE); EnableWindow(hTree, FALSE); SetWindowTextW(hClose, L"Cancel");
             std::thread(runInstall, sel, snd, lau, any, true, steps).detach();
-        } else if (LOWORD(wp) == 4) {
-            ShellExecuteW(h, L"open", PHOENIX_URL, nullptr, nullptr, SW_SHOWNORMAL);
-            addLog(L"Opened " + std::wstring(PHOENIX_URL) + L" - install Phoenix RC, then come back to this window.");
+        } else if ((LOWORD(wp) == 4 || LOWORD(wp) == 7) && !Busy) {
+            int which = LOWORD(wp) == 4 ? 0 : 1;
+            Busy = true; Cancel = false;
+            for (HWND b : hSetupBtn) EnableWindow(b, FALSE);
+            EnableWindow(hInstall, FALSE); SetWindowTextW(hClose, L"Cancel");
+            std::thread(installPhoenix, which, true).detach();
         } else if (LOWORD(wp) == 3) {
             if (Busy && hStatus && GetWindowTextLengthW(hClose) == 6) { Cancel = true; addLog(L"Cancelling after the current packages ..."); }
             else DestroyWindow(h);
@@ -1255,10 +1413,11 @@ static int runCli(const wchar_t *logPath, const wchar_t *folder) {
     int rc = 0;
     if (folder && *folder) {
         std::string p; for (const wchar_t *q = folder; *q; q++) p += (char) *q;
-        CatFolder *f = p == "ANY" || p == "STEPS" ? nullptr : findPath(Root, p);
+        CatFolder *f = p == "ANY" || p == "STEPS" || p.rfind("SETUP", 0) == 0 ? nullptr : findPath(Root, p);
         static const bool noSteps[2] = { false, false }, bothSteps[2] = { true, true };
         if (p == "ANY") runInstall({}, false, false, true, false, noSteps);
         else if (p == "STEPS") runInstall({}, false, false, false, false, bothSteps);
+        else if (p == "SETUP55" || p == "SETUP60") installPhoenix(p == "SETUP55" ? 0 : 1, false);
         else if (!f) { postLog(L"folder not found: " + std::wstring(folder)); rc = 1; }
         else { std::vector<std::pair<CatItem *, std::string>> sel; collectAll(*f, sel, p.substr(0, p.find('>'))); runInstall(sel, false, false, false, false, noSteps); }
     }
@@ -1302,7 +1461,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
         AnyItems[i].rawTarget = AnyDir + L"\\" + w1252(ANY_FILES[i].name);
         AnyItems[i].blockCrc = ANY_CRC[i];
     }
-    StepDir = app + L"\\Program";
+    StepDir = app + L"\\Program"; SetupDir = app + L"\\PhoenixSetup";
     for (int i = 0; i < 2; i++) {
         StepItems[i].name = STEPS[i].name; StepItems[i].id = STEPS[i].name; StepItems[i].size = STEPS[i].size; StepItems[i].md5 = STEPS[i].md5;
         StepItems[i].file = std::string("Program\\") + STEPS[i].name; StepItems[i].rawTarget = StepDir + L"\\" + w1252(STEPS[i].name);
@@ -1312,7 +1471,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
       LogFile = _wfopen(lf.c_str(), big ? L"w, ccs=UTF-8" : L"a, ccs=UTF-8"); }
     if (LogFile) { SYSTEMTIME t; GetLocalTime(&t); fwprintf(LogFile, L"\n===== %04d-%02d-%02d =====\n", t.wYear, t.wMonth, t.wDay); }
     delTree(S.stage);      // left over from an interrupted installation
-    delTree(AnyDir); delTree(StepDir);   // update files are always downloaded fresh
+    delTree(AnyDir); delTree(StepDir); delTree(SetupDir);   // update files are always downloaded fresh
     readIdList(S.instDat, S.installed); readIdList(S.skipDat, S.skipped);
 
     for (int i = 1; i < argc; i++) if (!_wcsicmp(argv[i], L"/cli") && i + 1 < argc) return runCli(argv[i + 1], i + 2 < argc ? argv[i + 2] : nullptr);
