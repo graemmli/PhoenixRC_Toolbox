@@ -1,83 +1,93 @@
 ```
-    ____  __                     _         ____  ______         _          ____           __        ____         
-   / __ \/ /_  ____  ___  ____  (_)  __   / __ \/ ____/  ____ _(_)___     /  _/___  _____/ /_____ _/ / /__  _____
-  / /_/ / __ \/ __ \/ _ \/ __ \/ / |/_/  / /_/ / /      / __ `/ / __ \    / // __ \/ ___/ __/ __ `/ / / _ \/ ___/
- / ____/ / / / /_/ /  __/ / / / />  <   / _, _/ /___   / /_/ / / /_/ /  _/ // / / (__  ) /_/ /_/ / / /  __/ /    
-/_/   /_/ /_/\____/\___/_/ /_/_/_/|_|  /_/ |_|\____/   \__,_/_/\____/  /___/_/ /_/____/\__/\__,_/_/_/\___/_/     
-    __                        __                          __               ______                                
-   / /_  __  __   _________  / /_   _______  ______  ____/ /___ ___  __   / __/ /_  _____  _____                 
-  / __ \/ / / /  / ___/ __ \/ __/  / ___/ / / / __ \/ __  / __ `/ / / /  / /_/ / / / / _ \/ ___/                 
- / /_/ / /_/ /  / /__/ /_/ / /_   (__  ) /_/ / / / / /_/ / /_/ / /_/ /  / __/ / /_/ /  __/ /                     
-/_.___/\__, /   \___/ .___/\__/  /____/\__,_/_/ /_/\__,_/\__,_/\__, /  /_/ /_/\__, /\___/_/                      
-      /____/       /_/                                        /____/         /____/                              
+    ____  __                     _         ____  ______   ______            ____
+   / __ \/ /_  ____  ___  ____  (_)  __   / __ \/ ____/  /_  __/___  ____  / / /_  ____  _  __
+  / /_/ / __ \/ __ \/ _ \/ __ \/ / |/_/  / /_/ / /        / / / __ \/ __ \/ / __ \/ __ \| |/_/
+ / ____/ / / / /_/ /  __/ / / / />  <   / _, _/ /___     / / / /_/ / /_/ / / /_/ / /_/ />  <
+/_/   /_/ /_/\____/\___/_/ /_/_/_/|_|  /_/ |_|\____/    /_/  \____/\____/_/_.___/\____/_/|_|
+    __                        __                          __               ______
+   / /_  __  __   _________  / /_   _______  ______  ____/ /___ ___  __   / __/ /_  _____  _____
+  / __ \/ / / /  / ___/ __ \/ __/  / ___/ / / / __ \/ __  / __ `/ / / /  / /_/ / / / / _ \/ ___/
+ / /_/ / /_/ /  / /__/ /_/ / /_   (__  ) /_/ / / / / /_/ / /_/ / /_/ /  / __/ / /_/ /  __/ /
+/_.___/\__, /   \___/ .___/\__/  /____/\__,_/_/ /_/\__,_/\__,_/\__, /  /_/ /_/\__, /\___/_/
+      /____/       /_/                                        /____/         /____/
 ```
 
 # Phoenix RC Toolbox
 
-All-in-one content installer for the RC flight simulator **Phoenix RC** (versions 5.x and 6.0),
-which is no longer maintained by its original developer.
+Install, update, patch and uninstall the RC flight simulator **Phoenix RC** (versions 5.x and 6.0)
+in one place. Phoenix is no longer maintained by its original developer; this is a community
+tool by cpt sunday flyer, who also runs the revived Phoenix RC online servers – see
+[flugsimulatoren.ch](https://www.flugsimulatoren.ch/).
 
-The revived Phoenix download server holds a large part of the Phoenix legacy: about 1,900 models
-(most of them collected and packed by rickp), 180+ scheme packs, 270 sites and the user guides.
-Inside the simulator you can only download them one by one. This installer installs whole
-categories at once – and the engine sound collection, which the simulator's download function
-cannot install.
+**Version 0.9 beta** – please report problems on [RCGroups](https://www.rcgroups.com/simulators-172/)
+or here on GitHub.
 
-Maintained by cpt sunday flyer, who also runs the revived Phoenix RC online servers –
-see [flugsimulatoren.ch](https://www.flugsimulatoren.ch/).
+## Download and start
 
-## Download and use
+Download the ZIP from the [Releases](../../releases) page, extract it and run
+`Phoenix RC Toolbox.exe`. Close Phoenix RC first. Everything else is downloaded when needed.
 
-Download the ZIP from the [Releases](../../releases) page.
+## What it does
 
-1. Close Phoenix RC.
-2. Extract the ZIP and run `Phoenix RC Toolbox.exe`.
-3. The installer reads the download catalog and shows it as a tree. For every category you see how
-   many items it has, how many are already installed and how much is left to download.
-4. Tick what you want and click **Install selected**. The free disk space and the estimated space
-   needed are shown below the tree.
-5. **Engine Sounds**: tick this entry to install the built-in engine sound collection
-   (118 engines). Windows asks for administrator rights, because the sounds go into the Phoenix
-   program folder. They are used by the models that need them.
-6. **Phoenix Launcher 1.2**: the newest original launcher (`PhoenixRC.exe`) of the developer is built
-   in as well. Many installations still run an older launcher from their CD or an older installer;
-   tick this entry to update it (administrator rights needed). The old file is kept as
-   `PhoenixRC.exe.orig`. Phoenix 4, where `PhoenixRC.exe` is the simulator itself, is left alone.
+The window shows what it found on your PC and only offers what fits:
 
+| Your PC | Offered |
+|---|---|
+| No Phoenix | **Install Phoenix 5.5.l** or **Install Phoenix 6.0.i**: downloads the full installer from flugsimulatoren.ch, checks every file and starts the Phoenix setup. |
+| Phoenix 3 or 4 | *Upgrade Phoenix 3/4 to 5.0.r* (the developer's original upgrade), then the steps below. |
+| Phoenix 5.0.x – 5.5.k | *Update Phoenix to 5.5.l* (all official updates in one package). Downloads are offered from 5.5.l on. |
+| Phoenix 5.5.l | Optional *Update Phoenix to 6.0.i*. 5.5.l and 6.0.i cannot fly together online, so it is your choice. |
+| Phoenix 5.5.l / 6.0.i | The whole download catalog, engine sounds, launcher, Bugfix Patcher, Emu, uninstall. |
+
+### Download catalog
+The revived download server holds about 1,900 models (most of them collected and packed by
+rickp), 180+ scheme packs, 270 sites and the user guides. Inside the simulator you can only
+download them one by one; here you tick whole categories and click **Install selected**.
 Already installed items are not downloaded again. You can cancel at any time and continue later.
+Every block is checked while it arrives; a damaged block is fetched again on its own.
+
+### Built in
+- **Engine Sounds** – the collection of 118 engines, which the simulator's download function
+  cannot install (it goes into the Phoenix program folder; administrator rights needed).
+- **Phoenix Launcher 1.2** – the newest original launcher of the developer, for installations
+  that still run an older one (the old file is kept as `PhoenixRC.exe.orig`).
+- **Bugfix Patcher** (Phoenix 5.5.l and 6.0.i) – the window of the
+  [Phoenix RC BugfixPatcher](https://github.com/graemmli/PhoenixRC_BugFixPatcher): fixes ghost
+  models and missing sticks after UAC prompts, the FPS drop of 6.0 in online mode and the
+  XAudio sound crashes. The fix DLL comes from that project's GitHub release.
+- **Emu** – lets Phoenix run with any joystick or USB transmitter instead of the Phoenix
+  interface cable. It is *PhoenixEmu*, a third-party tool from 2006 (`launcher.exe` +
+  `phnxdll.dll`), built into the exe. *Enable/Disable Emu...* sets it up as described in its
+  readme (Simulator.exe becomes PhoenixRC.exe, the original PhoenixRC.exe becomes updates.exe,
+  the Emu launcher runs as administrator) and can create a desktop shortcut "Phoenix RC (Emu)".
+  Disabling restores the original files. Disable it before installing Phoenix updates.
+- **Uninstall Phoenix...** – removes Phoenix completely: program folder, Phoenix Builder,
+  `Documents\PhoenixRC` with all downloads, the setup's `_backup` folders, start menu entries,
+  shortcuts and uninstall entries. Optionally your settings (transmitter profiles, options,
+  logbook) are saved as a zip on the desktop first.
 
 ## What it changes
 
 - Models, schemes, sites and user guides go into `Documents\PhoenixRC`, exactly where the
   simulator's own download function puts them, and are added to
   `Documents\PhoenixRC\Downloaded\installed.dat` – so Phoenix shows them as installed.
-- Engine sounds go into `resources\engines\...` and `resources\soundEffects\...` of every Phoenix
-  installation found on the PC.
-- The launcher update replaces an older launcher `PhoenixRC.exe` in Phoenix 5/6 installations with
-  the newest original launcher 1.2 (the first original is kept as `PhoenixRC.exe.orig`; rename it
-  back to undo).
-- **Existing files are never overwritten.** If a model or site folder already exists (installed
-  by hand, or another variant using the same folder), that package is skipped. Skipped packages
-  are remembered in `%LOCALAPPDATA%\Phoenix RC Toolbox\skipped.txt`.
-- Only a newer version of an already installed package replaces its own files, as Phoenix
-  itself would do.
-- Every package is first unpacked into a temporary folder and then moved into place in one step,
-  so an interrupted installation never leaves half a model behind.
+- Existing content is never overwritten: if a model or site folder already exists, that package
+  is skipped (remembered in `%LOCALAPPDATA%\Phoenix RC Toolbox\skipped.txt`). Only a newer
+  version of an installed package replaces its own files, as Phoenix itself would do.
+- Phoenix updates, engine sounds, the launcher, the Bugfix Patcher and the Emu change the Phoenix
+  program folder; Windows asks for administrator rights first.
 - Log: `%LOCALAPPDATA%\Phoenix RC Toolbox\install.log`.
 
-## Updating old Phoenix versions
+Connections: the Phoenix download server (catalog, content, updates – the same requests the
+simulator makes), www.flugsimulatoren.ch (Phoenix installers) and github.com (Bugfix Patcher DLL).
+Nothing else is sent anywhere.
 
-- **Phoenix 3 and 4** cannot reach today's servers. If the installer finds such an installation,
-  it offers *Upgrade Phoenix 3/4 to 5.0.r*: it downloads the developer's original upgrade
-  (ManualInstaller + 5 packages, about 975 MB, every block checked) and starts it. Follow its
-  steps. The files are kept until the upgrade has worked, so an interrupted download continues.
-- **Phoenix 5 and 6** update through the Phoenix launcher, one step at a time:
-  5.0.x – 5.5.k get the update to **5.5.l** first. Once on 5.5.l, the launcher offers **6.0.i**.
-  That second step is optional: 5.5.l and 6.0.i cannot fly together online, so everybody can
-  decide for himself. The installer shows the installed version of every Phoenix it finds.
+## Virus warnings
 
-Nothing is sent anywhere except the normal download requests to the Phoenix download server
-(the same requests the simulator makes).
+The Toolbox is new and not code-signed, it asks for administrator rights, downloads and starts
+installers, and it contains the Emu, which hooks into the simulator. Virus scanners and browsers
+may therefore warn about it. The source code of the Toolbox is in this repository. Windows
+SmartScreen: *More info → Run anyway*.
 
 ## Command line
 
@@ -87,25 +97,22 @@ Nothing is sent anywhere except the normal download requests to the Phoenix down
 `/cli` runs without a window: it writes a catalog summary to the log file and, with a folder path,
 installs that folder (for testing).
 
-### Virus warnings
-The installer is new and not yet code-signed. Some virus scanners and browsers may warn about
-it. The full source code is in this repository. Windows SmartScreen may also warn when you start
-it: *More info → Run anyway*.
-
 ## Building
 
-Windows 64-bit, built with MinGW-w64 (posix threads, C++17) and zlib. The network part needs
-RakNet with the wire format of the original Phoenix servers (RakNet 3.82); it is not part of this
-repository.
+Windows 64-bit, built with MinGW-w64 (posix threads, C++17), zlib and WinHTTP. The network part
+needs RakNet with the wire format of the original Phoenix servers (RakNet 3.82). Not part of this
+repository: RakNet, the engine sound package, the original launcher and the Emu files (resources
+in `app.rc`), and `patcher.c` from the BugfixPatcher repository.
 
 ## Credits
 
 - **rickp** – packed and sorted almost 1,900 models and the engine sound collection.
 - The authors of all models, schemes and sites in the catalog.
-- Phoenix RC by Runtime Games Ltd. This is an independent community project; it does not modify
-  any Phoenix program file.
+- The unknown author of PhoenixEmu.
+- [RCGroups](https://www.rcgroups.com/simulators-172/) – home of the Phoenix community.
+- Phoenix RC by Runtime Games Ltd. This is an independent community project.
 
 ## License
 
 MIT – see [LICENSE](LICENSE). The content installed from the download server, the built-in
-engine sounds and the built-in original Phoenix launcher belong to their authors.
+engine sounds, the original Phoenix launcher and PhoenixEmu belong to their authors.
