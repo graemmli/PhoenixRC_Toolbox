@@ -56,8 +56,8 @@ Every block is checked while it arrives; a damaged block is fetched again on its
   models and missing sticks after UAC prompts, the FPS drop of 6.0 in online mode and the
   XAudio sound crashes. Its fix DLL (X3DAudio1_7.dll 2.7, from the BugfixPatcher 1.0 release) is built in.
 - **Emu** – lets Phoenix run with any joystick or USB transmitter instead of the Phoenix
-  interface cable. It is *PhoenixEmu*, a third-party tool from 2006 (`launcher.exe` +
-  `phnxdll.dll`), built into the exe. *Enable/Disable Emu...* sets it up as described in its
+  interface cable. It is *PhoenixEmu* by George Papadopoulos (`launcher.exe` +
+  `phnxdll.dll`), integrated into the Toolbox. *Enable/Disable Emu...* sets it up as described in its
   readme (Simulator.exe becomes PhoenixRC.exe, the original PhoenixRC.exe becomes updates.exe,
   the Emu launcher runs as administrator) and can create a desktop shortcut "Phoenix RC (Emu)".
   Disabling restores the original files. Disable it before installing Phoenix updates.
@@ -108,7 +108,7 @@ in `app.rc`), and `patcher.c` + the fix DLL from the BugfixPatcher repository.
 
 - **rickp** – packed and sorted over 1,000 models and the engine sound collection.
 - The authors of all models, schemes and sites in the catalog.
-- The unknown author of PhoenixEmu.
+- **George Papadopoulos** – author of PhoenixEmu, integrated into the Toolbox.
 - [RCGroups](https://www.rcgroups.com/simulators-172/) – home of the Phoenix community.
 - Phoenix RC by Runtime Games Ltd. This is an independent community project.
 
