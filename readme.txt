@@ -28,8 +28,9 @@ Install, update, patch and uninstall Phoenix RC in one place.
    Already installed items are not downloaded again.
 
 Windows asks for administrator rights for everything that goes into the Phoenix
-program folder. Virus scanners may warn: the Toolbox is new, not code-signed and
-carries the Bugfix Patcher's fix DLL. The source code is on GitHub.
+program folder. The Toolbox is code-signed (Open Source Developer Schraemli Martin).
+Virus scanners may still warn: it is new and carries the Bugfix Patcher's fix DLL.
+The source code is on GitHub.
 
 Everything is logged to
 %LOCALAPPDATA%\Phoenix RC Toolbox\install.log

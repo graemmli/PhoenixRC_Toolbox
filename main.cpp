@@ -78,6 +78,9 @@ static int compatGetSystemMetricsForDpi(int i, UINT dpi) {
 #define GetSystemMetricsForDpi compatGetSystemMetricsForDpi
 
 static const unsigned char PX_FOLDER = 0x8a, PX_FILE_OPEN = 0x91, PX_FILE_DONE = 0x92, PX_FILE_DATA = 0x94;
+// 0xa0: own message, sent once after connecting: RakString "Phoenix RC Toolbox <version>". The revived DownloadServer shows and logs
+// it; the original server and older rebuilds only note an unknown message and carry on.
+static const unsigned char PX_CLIENT_NAME = 0xa0;
 static const char *DEFAULT_HOST = "phoenix-sim-online.com";
 static const unsigned short DEFAULT_PORT = 65001;
 static const int PARALLEL = 4;
@@ -752,7 +755,7 @@ struct Net {
                 if (k->data[0] == ID_CONNECTION_REQUEST_ACCEPTED) { srv = k->systemAddress; up = true; }
                 else if (k->data[0] == ID_CONNECTION_ATTEMPT_FAILED || k->data[0] == ID_NO_FREE_INCOMING_CONNECTIONS) { err = L"the server does not answer"; return false; }
             }
-            if (up) return true;
+            if (up) { BitStream h; h.Write((unsigned char) PX_CLIENT_NAME); wstr(h, "Phoenix RC Toolbox " PROGRAM_VERSION); send(h); return true; }
             Sleep(10);
         }
         err = L"the server does not answer"; return false;

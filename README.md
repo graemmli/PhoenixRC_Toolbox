@@ -19,7 +19,7 @@ in one place. Phoenix is no longer maintained by its original developer; this is
 tool by cpt sunday flyer, who also runs the revived Phoenix RC online servers – see
 [flugsimulatoren.ch](https://www.flugsimulatoren.ch/).
 
-**Version 1.0.0** – please report problems to martin@schraemli.com
+**Version 1.0.1** – please report problems to martin@schraemli.com
 or here on GitHub.
 
 ## Download and start
@@ -84,10 +84,11 @@ Nothing else is sent anywhere.
 
 ## Virus warnings
 
-The Toolbox is new and not code-signed, it asks for administrator rights, downloads and starts
-installers, and it carries the fix DLL of the Bugfix Patcher, which loads into the simulator.
-Virus scanners and browsers may therefore warn about it until it is better known. The source code
-of the Toolbox is in this repository. Windows SmartScreen: *More info → Run anyway*.
+From version 1.0.1 the Toolbox is code-signed (publisher: *Open Source Developer Schraemli Martin*,
+certificate by Certum). It asks for administrator rights, downloads and starts installers, and it
+carries the fix DLL of the Bugfix Patcher, which loads into the simulator, so virus scanners and
+browsers may still warn about it until it is better known. The source code of the Toolbox is in this
+repository. If Windows SmartScreen appears: *More info → Run anyway*.
 
 ## Command line
 
