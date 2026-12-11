@@ -19,7 +19,7 @@ in one place. Phoenix is no longer maintained by its original developer; this is
 tool by cpt sunday flyer, who also runs the revived Phoenix RC online servers – see
 [flugsimulatoren.ch](https://www.flugsimulatoren.ch/).
 
-**Version 0.9.2 beta** – please report problems to martin@schraemli.com
+**Version 0.9.3 beta** – please report problems to martin@schraemli.com
 or here on GitHub.
 
 ## Download and start
@@ -99,7 +99,7 @@ installs that folder (for testing).
 
 ## Building
 
-Windows 64-bit, built with MinGW-w64 (posix threads, C++17), zlib and WinHTTP. The network part
+Runs on 64-bit Windows 7 SP1 to Windows 11. Built with MinGW-w64 (posix threads, C++17), zlib and WinHTTP. The network part
 needs RakNet with the wire format of the original Phoenix servers (RakNet 3.82). Not part of this
 repository: RakNet, the engine sound package, the original launcher and the Emu files (resources
 in `app.rc`), and `patcher.c` + the fix DLL from the BugfixPatcher repository.

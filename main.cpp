@@ -52,6 +52,31 @@
 using namespace RakNet;
 using clk = std::chrono::steady_clock;
 
+// Windows 7/8 compatibility: the per-monitor DPI functions only exist from Windows 10 (1607). Imported directly, the exe
+// would not even start there ("entry point GetDpiForWindow not found"), so they are looked up at run time with a fallback.
+template <class F> static F user32Fn(const char *name) {
+    return (F) (void *) GetProcAddress(GetModuleHandleW(L"user32.dll"), name);
+}
+static UINT compatGetDpiForWindow(HWND h) {
+    static auto fn = user32Fn<UINT (WINAPI *)(HWND)>("GetDpiForWindow");
+    if (fn) return fn(h);
+    HDC dc = GetDC(nullptr); UINT dpi = dc ? (UINT) GetDeviceCaps(dc, LOGPIXELSX) : 96; if (dc) ReleaseDC(nullptr, dc);
+    return dpi ? dpi : 96;
+}
+static BOOL compatSystemParametersInfoForDpi(UINT a, UINT p, PVOID v, UINT w, UINT dpi) {
+    static auto fn = user32Fn<BOOL (WINAPI *)(UINT, UINT, PVOID, UINT, UINT)>("SystemParametersInfoForDpi");
+    if (fn) return fn(a, p, v, w, dpi);
+    return SystemParametersInfoW(a, p, v, w);
+}
+static int compatGetSystemMetricsForDpi(int i, UINT dpi) {
+    static auto fn = user32Fn<int (WINAPI *)(int, UINT)>("GetSystemMetricsForDpi");
+    if (fn) return fn(i, dpi);
+    return GetSystemMetrics(i);
+}
+#define GetDpiForWindow compatGetDpiForWindow
+#define SystemParametersInfoForDpi compatSystemParametersInfoForDpi
+#define GetSystemMetricsForDpi compatGetSystemMetricsForDpi
+
 static const unsigned char PX_FOLDER = 0x8a, PX_FILE_OPEN = 0x91, PX_FILE_DONE = 0x92, PX_FILE_DATA = 0x94;
 static const char *DEFAULT_HOST = "phoenix-sim-online.com";
 static const unsigned short DEFAULT_PORT = 65001;
@@ -1281,7 +1306,12 @@ static void progress(unsigned long long done, unsigned long long total, const st
 // HTTPS GET into a file, with progress and cancel
 static bool httpGet(const wchar_t *host, const wchar_t *path, const std::wstring &file, const std::wstring &label, std::wstring &err) {
     HINTERNET ses = WinHttpOpen(L"Phoenix RC Toolbox", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!ses) ses = WinHttpOpen(L"Phoenix RC Toolbox", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) {   // older than Windows 8.1 (no automatic proxy): WinHTTP there offers only TLS 1.0 unless asked; most sites need TLS 1.2
+        ses = WinHttpOpen(L"Phoenix RC Toolbox", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        DWORD tls = 0x800 /*TLS1_2*/ | 0x200 /*TLS1_1*/ | 0x80 /*TLS1*/;
+        if (ses && !WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls, sizeof tls))   // fails on Windows 7 without update KB3140245
+            postLog(L"Note: this Windows cannot use TLS 1.2 for downloads (Windows 7: install update KB3140245).");
+    }
     HINTERNET con = ses ? WinHttpConnect(ses, host, INTERNET_DEFAULT_HTTPS_PORT, 0) : nullptr;
     HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
     bool ok = false; HANDLE f = INVALID_HANDLE_VALUE;
