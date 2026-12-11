@@ -82,7 +82,7 @@ Connections: the Phoenix download server (catalog, content, updates – the same
 simulator makes) and www.flugsimulatoren.ch (Phoenix installers).
 Nothing else is sent anywhere.
 
-## Virus warnings
+## Windows warnings
 
 From version 1.0.1 the Toolbox is code-signed (publisher: *Open Source Developer Schraemli Martin*,
 certificate by Certum). It asks for administrator rights, downloads and starts installers, and it
