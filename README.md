@@ -19,7 +19,7 @@ in one place. Phoenix is no longer maintained by its original developer; this is
 tool by cpt sunday flyer, who also runs the revived Phoenix RC online servers – see
 [flugsimulatoren.ch](https://www.flugsimulatoren.ch/).
 
-**Version 0.9.3 beta** – please report problems to martin@schraemli.com
+**Version 1.0.0** – please report problems to martin@schraemli.com
 or here on GitHub.
 
 ## Download and start
@@ -40,7 +40,7 @@ The window shows what it found on your PC and only offers what fits:
 | Phoenix 5.5.l / 6.0.i | The whole download catalog, engine sounds, launcher, Bugfix Patcher, Emu, uninstall. |
 
 ### Download catalog
-The revived download server holds over 1,000 models (most of them collected and packed by
+The revived download server holds over 1,900 models (most of them collected and packed by
 rickp), 180+ scheme packs, 270 sites and the user guides. Inside the simulator you can only
 download them one by one; here you tick whole categories and click **Install selected**.
 Already installed items are not downloaded again. You can cancel at any time and continue later.
@@ -106,7 +106,7 @@ in `app.rc`), and `patcher.c` + the fix DLL from the BugfixPatcher repository.
 
 ## Credits
 
-- **rickp** – packed and sorted over 1,000 models and the engine sound collection.
+- **rickp** – packed and sorted most of the models and the engine sound collection.
 - The authors of all models, schemes and sites in the catalog.
 - **George Papadopoulos** – author of PhoenixEmu, integrated into the Toolbox.
 - [RCGroups](https://www.rcgroups.com/simulators-172/) – home of the Phoenix community.
