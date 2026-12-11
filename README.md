@@ -110,7 +110,7 @@ in `app.rc`), and `patcher.c` + the fix DLL from the BugfixPatcher repository.
 - The authors of all models, schemes and sites in the catalog.
 - **George Papadopoulos** – author of PhoenixEmu, integrated into the Toolbox.
 - [RCGroups](https://www.rcgroups.com/simulators-172/) – home of the Phoenix community.
-- Phoenix RC by Runtime Games Ltd. This is an independent community project.
+- Phoenix RC by Runtime Games Ltd.
 
 ## License
 
