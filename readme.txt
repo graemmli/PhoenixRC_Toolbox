@@ -36,5 +36,5 @@ Everything is logged to
 
 Source code, help and feedback:
 https://github.com/graemmli/PhoenixRC_Toolbox
-https://www.rcgroups.com/simulators-172/
+martin@schraemli.com
 https://www.flugsimulatoren.ch/

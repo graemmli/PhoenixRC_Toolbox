@@ -19,7 +19,7 @@ in one place. Phoenix is no longer maintained by its original developer; this is
 tool by cpt sunday flyer, who also runs the revived Phoenix RC online servers – see
 [flugsimulatoren.ch](https://www.flugsimulatoren.ch/).
 
-**Version 0.9.1 beta** – please report problems on [RCGroups](https://www.rcgroups.com/simulators-172/)
+**Version 0.9.2 beta** – please report problems to martin@schraemli.com
 or here on GitHub.
 
 ## Download and start
