@@ -15,5 +15,5 @@ launcher.bin
 # PhoenixEmu (built into the exe, not part of the repo)
 emu/
 
-# BugfixPatcher fix DLL (from its v1.0 release, built into the exe)
+# BugfixPatcher fix DLL (signed, from its v1.0.1 release, built into the exe)
 fix/

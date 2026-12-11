@@ -1461,7 +1461,7 @@ static std::wstring findFile(const std::wstring &dir, const std::wstring &prefix
     FindClose(h); return hit;
 }
 // The patcher window itself is the BugfixPatcher's own code (../PhoenixD3D9Fix/patcher.c, built in with -DPATCHER_EMBED); it runs in an
-// elevated instance of this program (/bugfix <dll>). The fix DLL (X3DAudio1_7.dll 2.7 from the BugfixPatcher 1.0 release) is built in too
+// elevated instance of this program (/bugfix <dll>). The fix DLL (X3DAudio1_7.dll 2.7, signed, from the BugfixPatcher 1.0.1 release) is built in too
 // (resource FIX_DLL) and written to PatchDir for that instance.
 static void openPatcher(bool start) {
     delTree(PatchDir); makeDirs(PatchDir);
