@@ -107,7 +107,7 @@ in `app.rc`), and `patcher.c` + the fix DLL from the BugfixPatcher repository.
 
 ## Credits
 
-- **rickp** – packed and sorted most of the models and the engine sound collection.
+- **rickp** – packed and sorted most of the models.
 - The authors of all models, schemes and sites in the catalog.
 - **George Papadopoulos** – author of PhoenixEmu, integrated into the Toolbox.
 - [RCGroups](https://www.rcgroups.com/simulators-172/) – home of the Phoenix community.
