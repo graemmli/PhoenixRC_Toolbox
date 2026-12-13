@@ -19,7 +19,7 @@ in one place. Phoenix is no longer maintained by its original developer; this is
 tool by cpt sunday flyer, who also runs the revived Phoenix RC online servers – see
 [flugsimulatoren.ch](https://www.flugsimulatoren.ch/).
 
-**Version 1.0.3** – please report problems to martin@schraemli.com
+**Version 1.0.4** – please report problems to martin@schraemli.com
 or here on GitHub.
 
 ## Download and start
@@ -58,7 +58,8 @@ Every block is checked while it arrives; a damaged block is fetched again on its
 - **Bugfix Patcher** (Phoenix 5.5.l and 6.0.i) – the window of the
   [Phoenix RC BugfixPatcher](https://github.com/graemmli/PhoenixRC_BugFixPatcher): fixes ghost
   models and missing sticks after UAC prompts, the FPS drop of 6.0 in online mode and the
-  XAudio sound crashes. Its fix DLL (X3DAudio1_7.dll 2.7, from the BugfixPatcher 1.0 release) is built in.
+  XAudio sound crashes, and (new in 1.0.4) a security fix, recommended. Its fix DLL (X3DAudio1_7.dll 2.8, from the
+  BugfixPatcher 1.1 release) is built in.
 - **Emu** – lets Phoenix run with any joystick or USB transmitter instead of the Phoenix
   interface cable. It is *PhoenixEmu* by George Papadopoulos (`launcher.exe` +
   `phnxdll.dll`), integrated into the Toolbox. *Enable/Disable Emu...* sets it up as described in its
