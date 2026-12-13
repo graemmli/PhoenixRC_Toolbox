@@ -19,7 +19,7 @@ in one place. Phoenix is no longer maintained by its original developer; this is
 tool by cpt sunday flyer, who also runs the revived Phoenix RC online servers – see
 [flugsimulatoren.ch](https://www.flugsimulatoren.ch/).
 
-**Version 1.0.2** – please report problems to martin@schraemli.com
+**Version 1.0.3** – please report problems to martin@schraemli.com
 or here on GitHub.
 
 ## Download and start
@@ -83,7 +83,7 @@ Every block is checked while it arrives; a damaged block is fetched again on its
 - Log: `%LOCALAPPDATA%\Phoenix RC Toolbox\install.log`.
 
 Connections: the Phoenix download server (catalog, content, updates – the same requests the
-simulator makes) and www.flugsimulatoren.ch (Phoenix installers).
+simulator makes) and www.flugsimulatoren.ch (Phoenix installers, engine sounds).
 Nothing else is sent anywhere.
 
 ## Windows warnings
