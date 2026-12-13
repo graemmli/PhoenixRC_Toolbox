@@ -46,9 +46,13 @@ download them one by one; here you tick whole categories and click **Install sel
 Already installed items are not downloaded again. You can cancel at any time and continue later.
 Every block is checked while it arrives; a damaged block is fetched again on its own.
 
-### Built in
-- **Engine Sounds** – the collection of 118 engines, which the simulator's download function
+### Engine sounds
+- **Engine Sounds** – the collection of 120 engines, which the simulator's download function
   cannot install (it goes into the Phoenix program folder; administrator rights needed).
+  Since 1.0.3 it is no longer built into the exe: the Toolbox downloads it (165 MB) from
+  www.flugsimulatoren.ch when you install the sounds, checks it (SHA-256) and keeps it for next time.
+
+### Built in
 - **Phoenix Launcher 1.2** – the newest original launcher of the developer, for installations
   that still run an older one (the old file is kept as `PhoenixRC.exe.orig`).
 - **Bugfix Patcher** (Phoenix 5.5.l and 6.0.i) – the window of the
@@ -102,8 +106,9 @@ installs that folder (for testing).
 
 Runs on 64-bit Windows 7 SP1 to Windows 11. Built with MinGW-w64 (posix threads, C++17), zlib and WinHTTP. The network part
 needs RakNet with the wire format of the original Phoenix servers (RakNet 3.82). Not part of this
-repository: RakNet, the engine sound package, the original launcher and the Emu files (resources
-in `app.rc`), and `patcher.c` + the fix DLL from the BugfixPatcher repository.
+repository: RakNet, the original launcher and the Emu files (resources in `app.rc`), and
+`patcher.c` + the fix DLL from the BugfixPatcher repository. `sounds_list.h` (list, size and SHA-256 of the
+engine sound package) is made with `python gen_sounds.py Engine_Sounds_Collection.pkg`.
 
 ## Credits
 
@@ -115,5 +120,5 @@ in `app.rc`), and `patcher.c` + the fix DLL from the BugfixPatcher repository.
 
 ## License
 
-MIT – see [LICENSE](LICENSE). The content installed from the download server, the built-in
+MIT – see [LICENSE](LICENSE). The content installed from the download server, the
 engine sounds, the original Phoenix launcher and PhoenixEmu belong to their authors.

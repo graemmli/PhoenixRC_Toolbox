@@ -1,10 +1,11 @@
 // Phoenix RC Toolbox
 // Reads the download catalog from the Phoenix download server (same protocol as the simulator), compares it with
-// Documents\PhoenixRC\Downloaded\installed.dat and installs whole categories. Engine sounds are built in and go
-// into the Phoenix program folder(s) (needs administrator rights, done by a second, elevated instance).
+// Documents\PhoenixRC\Downloaded\installed.dat and installs whole categories. Engine sounds are downloaded from
+// www.flugsimulatoren.ch (since 1.0.3, checked with SHA-256) and go into the Phoenix program folder(s) (needs administrator
+// rights, done by a second, elevated instance).
 //
 //   "Phoenix RC Toolbox.exe" [/server host[:port]]
-//   "Phoenix RC Toolbox.exe" /elevated <logfile> [sounds] [launcher] [docs=<dir>] [step0=<pkg>] [step1=<pkg>]   (internal, elevated)
+//   "Phoenix RC Toolbox.exe" /elevated <logfile> [sounds] [launcher] [docs=<dir>] [step0=<pkg>] [step1=<pkg>] [sndpkg=<pkg>]   (internal, elevated)
 //
 // Rules: existing files are never overwritten (except when the catalog has a newer version of an installed package).
 // A model/site package whose folder already exists is skipped (other variant or installed by hand).
@@ -48,6 +49,7 @@
 #include <vector>
 
 #include "version.h"
+#include "sounds_list.h"   // engine sound file list, size and SHA-256 (gen_sounds.py)
 
 using namespace RakNet;
 using clk = std::chrono::steady_clock;
@@ -209,13 +211,40 @@ static std::wstring safeJoin(const std::wstring &base, const std::string &rel) {
     return out;
 }
 
-// ================================================================ engine sounds (built in, resource "SOUNDS")
-static bool soundsPkg(Pkg &pkg, std::wstring &err) {
-    HRSRC r = FindResourceW(nullptr, L"SOUNDS", MAKEINTRESOURCEW(10));
-    HGLOBAL g = r ? LoadResource(nullptr, r) : nullptr;
-    const unsigned char *b = g ? (const unsigned char *) LockResource(g) : nullptr;
-    if (!b) { err = L"sound data missing in the installer"; return false; }
-    return parsePkg(b, SizeofResource(nullptr, r), pkg, err);
+// ================================================================ engine sounds (downloaded since 1.0.3)
+// Until 1.0.2 the 173 MB sound package was built into the exe. Loaded through the simulator's own downloader (catalog entry),
+// that made the 32-bit simulator crash on big installations while unpacking. Now only the file list is built in (sounds_list.h);
+// the package is downloaded when the sounds are installed, kept in %LOCALAPPDATA%\Phoenix RC Toolbox and checked with SHA-256.
+static const wchar_t *SOUNDS_HOST = L"www.flugsimulatoren.ch", *SOUNDS_PATH = L"/Files/Engine_Sounds_Collection.pkg";
+static std::wstring SoundsCache;   // %LOCALAPPDATA%\Phoenix RC Toolbox\Engine_Sounds_Collection.pkg
+static std::string sha256hex(const unsigned char *d, size_t n) {
+    BCRYPT_ALG_HANDLE alg = nullptr; BCRYPT_HASH_HANDLE h = nullptr; unsigned char out[32] = {}; std::string r;
+    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
+        if (BCryptCreateHash(alg, &h, nullptr, 0, nullptr, 0, 0) == 0) {
+            while (n) { ULONG part = (ULONG) (n > (1u << 30) ? (1u << 30) : n); BCryptHashData(h, (PUCHAR) d, part, 0); d += part; n -= part; }
+            BCryptFinishHash(h, out, 32, 0); BCryptDestroyHash(h);
+            char t[3]; for (unsigned char c : out) { snprintf(t, 3, "%02x", c); r += t; }
+        }
+        BCryptCloseAlgorithmProvider(alg, 0);
+    }
+    return r;
+}
+// read the downloaded sound package and check size + SHA-256 (the elevated instance checks again before it writes anything)
+static bool readSoundsFile(const std::wstring &path, std::vector<unsigned char> &buf, std::wstring &err) {
+    HANDLE f = CreateFileW(longPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) { err = L"sound package not downloaded"; return false; }
+    LARGE_INTEGER sz; GetFileSizeEx(f, &sz); bool ok = false;
+    if ((unsigned long long) sz.QuadPart != SOUNDS_SIZE) err = L"sound package has the wrong size";
+    else {
+        buf.resize((size_t) SOUNDS_SIZE); size_t got = 0; DWORD r = 0;
+        while (got < buf.size() && ReadFile(f, buf.data() + got, (DWORD) std::min<size_t>(buf.size() - got, 1u << 24), &r, nullptr) && r) got += r;
+        if (got != buf.size()) err = L"cannot read the sound package";
+        else if (sha256hex(buf.data(), buf.size()) != SOUNDS_SHA256) err = L"sound package is damaged or not the expected one (SHA-256)";
+        else ok = true;
+    }
+    CloseHandle(f);
+    if (!ok) buf.clear();
+    return ok;
 }
 
 // Phoenix program folders (same search as the BugfixPatcher)
@@ -308,8 +337,8 @@ static std::vector<std::wstring> findInstalls(bool old = false) {
     return v;
 }
 // how many sound files are missing in the given install
-static int missingSounds(const Pkg &s, const std::wstring &dir) {
-    int m = 0; for (auto &f : s.files) if (f.loc == 0) { std::wstring t = safeJoin(dir, f.rel); if (!t.empty() && !exists(t)) m++; }
+static int missingSounds(const std::wstring &dir) {
+    int m = 0; for (int i = 0; SOUND_FILES[i]; i++) { std::wstring t = safeJoin(dir, SOUND_FILES[i]); if (!t.empty() && !exists(t)) m++; }
     return m;
 }
 // ---- launcher (original PhoenixRC.exe of the developer, newest version 1.2, resource "LAUNCHER")
@@ -593,7 +622,7 @@ static bool zipFolder(const std::wstring &dir, const std::wstring &zip, const st
 }
 
 // elevated instance: program update steps, engine sounds and/or launcher into every install, log to file. Exit code = number of errors.
-static int installElevated(const wchar_t *logPath, bool doSounds, bool doLauncher, const std::wstring *stepPkg, const std::wstring &phx) {
+static int installElevated(const wchar_t *logPath, bool doSounds, bool doLauncher, const std::wstring *stepPkg, const std::wstring &phx, const std::wstring &sndPkg) {
     FILE *log = _wfopen(logPath, L"w, ccs=UTF-8");
     auto L = [&](const std::wstring &s) { if (log) { fwprintf(log, L"%ls\n", s.c_str()); fflush(log); } };
     auto inst = findInstalls(); int errors = 0;
@@ -618,8 +647,9 @@ static int installElevated(const wchar_t *logPath, bool doSounds, bool doLaunche
         }
     }
     if (!doSounds) { if (log) fclose(log); return errors; }
-    Pkg s; std::wstring err;
-    if (!soundsPkg(s, err)) { L(L"ERROR: " + err); if (log) fclose(log); return errors + 1; }
+    Pkg s; std::wstring err; std::vector<unsigned char> raw;
+    if (!readSoundsFile(sndPkg, raw, err) || !parsePkg(raw.data(), raw.size(), s, err)) { L(L"Engine sounds: ERROR, " + err); if (log) fclose(log); return errors + 1; }
+    raw.clear(); raw.shrink_to_fit();
     for (auto &dir : inst) {
         int wrote = 0, had = 0, failed = 0;
         for (auto &f : s.files) {
@@ -817,7 +847,8 @@ static HFONT hFont;
 static CatFolder Root;
 static std::atomic<bool> Busy{ false }, Cancel{ false };
 static std::string Host = DEFAULT_HOST; static unsigned short Port = DEFAULT_PORT;
-static Pkg Sounds; static bool SoundsOk = false; static std::vector<std::wstring> Installs; static int SoundsMissing = 0;
+static std::vector<std::wstring> Installs; static int SoundsMissing = 0;
+static bool fetchSounds(std::wstring &err);
 static HTREEITEM hSoundsItem = nullptr, hLauncherItem = nullptr;
 static std::wstring PatchDir, EmuDir;   // %LOCALAPPDATA%\Phoenix RC Toolbox\BugfixPatcher
 static int LauncherOld = 0, LauncherCurrent = 0;
@@ -906,11 +937,11 @@ static void addTree(CatFolder &f, HTREEITEM parent, const std::string &top) {
 static void relabel(CatFolder &f, const std::string &top) { if (f.h) setLabel(f.h, labelFor(f, top)); for (auto &k : f.kids) relabel(*k, top); }
 static std::wstring soundsLabel() {
     wchar_t b[512];
-    int engines = 0; for (auto &f : Sounds.files) if (f.rel.size() > 4 && lower(f.rel.substr(f.rel.size() - 4)) == ".pxe") engines++;
-    if (!SoundsOk) return L"Engine Sounds (built in)   - not available";
-    if (Installs.empty()) swprintf(b, 512, L"Engine Sounds (built in, %d engines)   - no Phoenix installation found", engines);
-    else if (SoundsMissing == 0) swprintf(b, 512, L"Engine Sounds (built in, %d engines)   (all installed in %d Phoenix folder(s))", engines, (int) Installs.size());
-    else swprintf(b, 512, L"Engine Sounds (built in, %d engines)   (%d files to install in %d Phoenix folder(s), needs administrator rights)", engines, SoundsMissing, (int) Installs.size());
+    const int engines = SOUND_ENGINES; const std::wstring dl = fmtBytes(SOUNDS_SIZE);
+    if (Installs.empty()) swprintf(b, 512, L"Engine Sounds (%d engines)   - no Phoenix installation found", engines);
+    else if (SoundsMissing == 0) swprintf(b, 512, L"Engine Sounds (%d engines)   (all installed in %d Phoenix folder(s))", engines, (int) Installs.size());
+    else swprintf(b, 512, L"Engine Sounds (%d engines, download %ls)   (%d files to install in %d Phoenix folder(s), needs administrator rights)",
+                  engines, dl.c_str(), SoundsMissing, (int) Installs.size());
     return b;
 }
 
@@ -957,12 +988,9 @@ static void loadCatalog() {
     }
     net.close();
     wchar_t b[200]; swprintf(b, 200, L"Catalog: %d packages in %d folders.", files, folders - 1); postLog(b);
-    std::wstring e2;
-    SoundsOk = soundsPkg(Sounds, e2);
-    if (!SoundsOk) postLog(L"Engine sounds: " + e2);
     Installs = findInstalls(); SoundsMissing = 0;
     for (auto &d : Installs) {
-        int m = missingSounds(Sounds, d); SoundsMissing += m;
+        int m = missingSounds(d); SoundsMissing += m;
         std::string v = readVer(d);
         std::wstring hint = v.empty() ? L"  - version unknown" : v < MIN_VERSION ? L"  - must be updated to 5.5.l first (offered below)" :
                             v < "6.0.i" ? L"  - update to 6.0.i offered below (optional)" : L"  - up to date";
@@ -1108,6 +1136,7 @@ static void runElevated(bool sounds, bool launcher, const bool *steps) {
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring args = L"/elevated \"" + logf + L"\"" + (sounds ? L" sounds" : L"") + (launcher ? L" launcher" : L"") + L" \"docs=" + S.phx + L"\"";
     for (int i = 0; i < 2; i++) if (steps[i]) args += L" \"step" + std::to_wstring(i) + L"=" + StepItems[i].rawTarget + L"\"";
+    if (sounds) args += L" \"sndpkg=" + SoundsCache + L"\"";
     std::vector<std::string> verBefore; for (auto &d : Installs) verBefore.push_back(readVer(d));
     int before = SoundsMissing, oldBefore = LauncherOld;
     SHELLEXECUTEINFOW se = { sizeof se }; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"runas"; se.lpFile = exe; se.lpParameters = args.c_str(); se.nShow = SW_HIDE;
@@ -1116,7 +1145,7 @@ static void runElevated(bool sounds, bool launcher, const bool *steps) {
     FILE *f = _wfopen(logf.c_str(), L"r, ccs=UTF-8");
     if (f) { wchar_t line[1024]; while (fgetws(line, 1024, f)) { size_t n = wcslen(line); while (n && (line[n - 1] == L'\n' || line[n - 1] == L'\r')) line[--n] = 0; postLog(line); } fclose(f); }
     Installs = findInstalls();
-    SoundsMissing = 0; for (auto &d : Installs) SoundsMissing += missingSounds(Sounds, d);
+    SoundsMissing = 0; for (auto &d : Installs) SoundsMissing += missingSounds(d);
     countLaunchers();
     std::wstring msg; wchar_t mb[600];
     if (st) {
@@ -1274,6 +1303,10 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
             }
         }
     }
+    if (!stop && !Cancel && sounds) {   // engine sounds: download (or take the copy from last time) before asking for administrator rights
+        std::wstring err;
+        if (!fetchSounds(err)) { postLog(L"Engine sounds NOT installed: " + err); sounds = false; failed++; }
+    }
     if (!stop && !Cancel && (steps[0] || steps[1] || sounds || launcher)) {
         if (runAny) runElevated(sounds, launcher, steps);
         else postLog(L"Test mode: elevated part not started.");
@@ -1307,7 +1340,8 @@ static void progress(unsigned long long done, unsigned long long total, const st
                               (LPARAM) new std::wstring(what + L"   " + fmtBytes(done) + L" of " + fmtBytes(total)));
 }
 // HTTPS GET into a file, with progress and cancel
-static bool httpGet(const wchar_t *host, const wchar_t *path, const std::wstring &file, const std::wstring &label, std::wstring &err) {
+// needFree: free disk space required for the download (0: room for a Phoenix setup zip, unpacked and installed)
+static bool httpGet(const wchar_t *host, const wchar_t *path, const std::wstring &file, const std::wstring &label, std::wstring &err, unsigned long long needFree = 0) {
     HINTERNET ses = WinHttpOpen(L"Phoenix RC Toolbox", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) {   // older than Windows 8.1 (no automatic proxy): WinHTTP there offers only TLS 1.0 unless asked; most sites need TLS 1.2
         ses = WinHttpOpen(L"Phoenix RC Toolbox", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -1327,9 +1361,9 @@ static bool httpGet(const wchar_t *host, const wchar_t *path, const std::wstring
         wchar_t lenTxt[32] = L"0"; DWORD ll = sizeof lenTxt;
         WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, lenTxt, &ll, WINHTTP_NO_HEADER_INDEX);
         unsigned long long total = _wcstoui64(lenTxt, nullptr, 10), got = 0;
+        if (total && !needFree) needFree = total * 3 + (total > (100u << 20) ? (4ull << 30) : 0);
         if (status != 200) { wchar_t b[100]; swprintf(b, 100, L"server answered %lu", status); done(b); }
-        else if (total && freeBytes(file) < total * 3 + (total > (100u << 20) ? (4ull << 30) : 0))
-            done(L"not enough free disk space (needs about " + fmtBytes(total * 3 + (total > (100u << 20) ? (4ull << 30) : 0)) + L")");
+        else if (total && freeBytes(file) < needFree) done(L"not enough free disk space (needs about " + fmtBytes(needFree) + L")");
         else if ((f = CreateFileW(longPath(file).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)) == INVALID_HANDLE_VALUE) done(L"cannot write " + file);
         else {
             std::vector<char> buf(1 << 20); ok = true;
@@ -1347,6 +1381,19 @@ static bool httpGet(const wchar_t *host, const wchar_t *path, const std::wstring
     }
     if (req) WinHttpCloseHandle(req); if (con) WinHttpCloseHandle(con); if (ses) WinHttpCloseHandle(ses);
     return ok;
+}
+// engine sounds: the copy from last time if it is still the right one, else download it from www.flugsimulatoren.ch and check it
+static bool fetchSounds(std::wstring &err) {
+    std::vector<unsigned char> buf;
+    if (readSoundsFile(SoundsCache, buf, err)) { postLog(L"Engine sounds: using the package downloaded earlier (checked)."); return true; }
+    std::wstring part = SoundsCache + L".part";
+    postLog(std::wstring(L"Engine sounds: downloading ") + fmtBytes(SOUNDS_SIZE) + L" from https://" + SOUNDS_HOST + SOUNDS_PATH + L" ...");
+    if (!httpGet(SOUNDS_HOST, SOUNDS_PATH, part, L"Downloading engine sounds", err, SOUNDS_SIZE + (100ull << 20))) { DeleteFileW(longPath(part).c_str()); return false; }
+    if (!readSoundsFile(part, buf, err)) { DeleteFileW(longPath(part).c_str()); return false; }
+    buf.clear();
+    if (!MoveFileExW(longPath(part).c_str(), longPath(SoundsCache).c_str(), MOVEFILE_REPLACE_EXISTING)) { DeleteFileW(longPath(part).c_str()); err = L"cannot write " + SoundsCache; return false; }
+    postLog(L"Engine sounds: download complete (checked).");
+    return true;
 }
 static bool httpDownload(const SetupZip &z, const std::wstring &file, std::wstring &err) {
     return httpGet(z.host, z.path, file, std::wstring(L"Downloading Phoenix ") + z.ver, err);
@@ -1804,7 +1851,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         bool changed = r->first != Installs || r->second != OldInstalls;
         Installs = r->first; OldInstalls = r->second; delete r; Busy = false;
         if (changed) {
-            SoundsMissing = 0; for (auto &d : Installs) SoundsMissing += missingSounds(Sounds, d);
+            SoundsMissing = 0; for (auto &d : Installs) SoundsMissing += missingSounds(d);
             countLaunchers();
             for (auto &d : Installs) addLog(L"Phoenix " + w1252(readVer(d)) + L" found: " + d);
             for (auto &d : OldInstalls) addLog(L"Phoenix 3/4 found: " + d);
@@ -1981,6 +2028,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 // ================================================================ test mode without window (for ssh):
 //   /cli <logfile> [catalog folder path, e.g. "Sites>Official"]  -> catalog summary, optionally installs that folder
+//        (or ANY, STEPS, SETUP55, SETUP60, PATCHER, EMU, SOUNDS: test of that part without the elevated step)
 static CatFolder *findPath(CatFolder &f, const std::string &path) {
     if (!_stricmp(f.path.c_str(), path.c_str())) return &f;
     for (auto &k : f.kids) if (CatFolder *r = findPath(*k, path)) return r;
@@ -2005,10 +2053,11 @@ static int runCli(const wchar_t *logPath, const wchar_t *folder) {
     int rc = 0;
     if (folder && *folder) {
         std::string p; for (const wchar_t *q = folder; *q; q++) p += (char) *q;
-        CatFolder *f = p == "ANY" || p == "STEPS" || p.rfind("SETUP", 0) == 0 ? nullptr : findPath(Root, p);
+        CatFolder *f = p == "ANY" || p == "STEPS" || p == "SOUNDS" || p.rfind("SETUP", 0) == 0 ? nullptr : findPath(Root, p);
         static const bool noSteps[2] = { false, false }, bothSteps[2] = { true, true };
         if (p == "ANY") runInstall({}, false, false, true, false, noSteps);
         else if (p == "STEPS") runInstall({}, false, false, false, false, bothSteps);
+        else if (p == "SOUNDS") runInstall({}, true, false, false, false, noSteps);   // download + check only, the elevated part is not started
         else if (p == "SETUP55" || p == "SETUP60") installPhoenix(p == "SETUP55" ? 0 : 1, false);
         else if (p == "PATCHER") openPatcher(false);
         else if (p == "EMU") { auto in = findInstalls(); if (!in.empty()) emuWorker(in[0], true, false, true); }
@@ -2029,14 +2078,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
             return uninstallElevated(argv[i + 1], dirs);
         }
         if (!_wcsicmp(argv[i], L"/elevated") && i + 1 < argc) {
-            bool snd = false, lau = false; std::wstring step[2], docs = knownFolder(CSIDL_PERSONAL) + L"\\PhoenixRC";
+            bool snd = false, lau = false; std::wstring step[2], docs = knownFolder(CSIDL_PERSONAL) + L"\\PhoenixRC", sndPkg;
             for (int j = i + 2; j < argc; j++) {
                 if (!_wcsicmp(argv[j], L"sounds")) snd = true; if (!_wcsicmp(argv[j], L"launcher")) lau = true;
                 if (!_wcsnicmp(argv[j], L"docs=", 5)) docs = argv[j] + 5;
                 if (!_wcsnicmp(argv[j], L"step0=", 6)) step[0] = argv[j] + 6;
                 if (!_wcsnicmp(argv[j], L"step1=", 6)) step[1] = argv[j] + 6;
+                if (!_wcsnicmp(argv[j], L"sndpkg=", 7)) sndPkg = argv[j] + 7;
             }
-            return installElevated(argv[i + 1], snd, lau, step, docs);
+            return installElevated(argv[i + 1], snd, lau, step, docs, sndPkg);
         }
         if (!_wcsicmp(argv[i], L"/server") && i + 1 < argc) {
             std::wstring s = argv[++i]; size_t c = s.find(L':');
@@ -2056,7 +2106,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR, int show) {
         delTree(knownFolder(CSIDL_PERSONAL) + L"\\PhoenixRC\\~ContentInstaller.tmp");
         delTree(knownFolder(CSIDL_PERSONAL) + L"\\PhoenixRC\\~AioInstaller.tmp");
     }
-    makeDirs(app); S.skipDat = app + L"\\skipped.txt";
+    makeDirs(app); S.skipDat = app + L"\\skipped.txt"; SoundsCache = app + L"\\Engine_Sounds_Collection.pkg";
     S.stage = S.phx + L"\\~Toolbox.tmp";
     AnyDir = app + L"\\ANY_to_5.0.r";
     for (int i = 0; i < 6; i++) {
