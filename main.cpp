@@ -836,10 +836,12 @@ static HWND hWnd, hTree, hInfo, hStatus, hProg, hLog, hInstall, hClose, hSetupBt
 static const wchar_t *THANKS_URL = L"https://www.rcgroups.com/simulators-172/";
 static const wchar_t *PHOENIX_URL = L"https://www.flugsimulatoren.ch";
 // complete Phoenix installers (original 5.5.k ISO with the updates applied), offered when no Phoenix is installed
-struct SetupZip { const wchar_t *ver, *host, *path, *folder; };
+// sha256: the zip as it is on the website (since 1.0.6). setup.exe runs with administrator rights, so only the expected file is started;
+// a new zip on the website needs a new Toolbox version.
+struct SetupZip { const wchar_t *ver, *host, *path, *folder; const char *sha256; };
 static const SetupZip SETUPS[2] = {
-    { L"5.5.l", L"www.flugsimulatoren.ch", L"/Files/PhoenixRC_5.5.l_Installation.zip", L"PhoenixRC_5.5.l" },
-    { L"6.0.i", L"www.flugsimulatoren.ch", L"/Files/PhoenixRC_6.0.i_Installation.zip", L"PhoenixRC_6.0.i" },
+    { L"5.5.l", L"www.flugsimulatoren.ch", L"/Files/PhoenixRC_5.5.l_Installation.zip", L"PhoenixRC_5.5.l", "5f7e1196521df61a1fd516275bfccace3c5a82a4d0ae19b4ef8a8fba019ad533" },
+    { L"6.0.i", L"www.flugsimulatoren.ch", L"/Files/PhoenixRC_6.0.i_Installation.zip", L"PhoenixRC_6.0.i", "a633ead7dde42fdb0302bdd6ffca204fb6eabd10a6ae8d4c9b779cc25155cd36" },
 };
 static std::wstring SetupDir;   // %LOCALAPPDATA%\Phoenix RC Toolbox\PhoenixSetup
 static bool CatalogOk = false;
@@ -1017,7 +1019,7 @@ static bool phoenixRunning() {
 }
 
 struct Xfer { CatItem *it; std::string top; uint32_t tid = 0, got = 0; bool haveTid = false; std::vector<unsigned char> buf; clk::time_point last; int tries = 0, attempt = 1, bad = 0;
-              uint32_t vpos = 0; int rewinds = 0; std::vector<unsigned char> tmp; };   // vpos: next .pkg chunk to check while it arrives
+              uint32_t vpos = 0; int rewinds = 0, reopens = 0; std::vector<unsigned char> tmp; };   // vpos: next .pkg chunk to check while it arrives
 
 // .pkg downloads: every zlib chunk is unpacked as soon as it is complete. A damaged one (the byte sum of a piece misses some damage)
 // returns its start offset, so only that chunk is asked again instead of the whole package. UINT32_MAX = all fine so far.
@@ -1183,14 +1185,37 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
     for (int i = 0; i < 2; i++) if (steps[i]) pre.push_back({ &StepItems[i], "Program" });
     delTree(AnyDir); delTree(StepDir);   // always fresh from the server, nothing kept between runs
     unsigned long long total = 0, done = 0;
-    auto fetch = [&](std::vector<std::pair<CatItem *, std::string>> &sel) {
+    std::vector<std::pair<CatItem *, std::string>> timedOut;   // packages that got no data for about a minute: tried once more at the end
+    bool serverGone = false;   // the download server stayed unreachable: no further attempts in this run
+    // connect, and if the server is not there (restart, short outage) keep trying for about 2 minutes
+    auto connectPatient = [&](Net &net, std::wstring &err) {
+        if (net.connect(err)) return true;
+        postLog(L"Download server not reachable - trying again for up to 2 minutes ...");
+        auto t1 = clk::now();
+        while (!Cancel && clk::now() - t1 < std::chrono::minutes(2)) {
+            if (!CliLog) PostMessageW(hWnd, WM_PROGRESS, total ? (WPARAM) (done * 1000 / total) : 0, (LPARAM) new std::wstring(L"Download server not reachable - trying again ..."));
+            for (int i = 0; i < 50 && !Cancel; i++) Sleep(100);   // 5 s, cancel stays possible
+            if (Cancel) break;
+            if (net.connect(err)) { postLog(L"Connected again."); return true; }
+        }
+        return false;
+    };
+    // countLeft: packages not downloaded when the server went away count as failed (the program updates are counted by their own check)
+    auto fetch = [&](std::vector<std::pair<CatItem *, std::string>> &sel, bool countLeft) {
     total = 0; done = 0; for (auto &s : sel) total += s.first->size;
     if (!sel.empty()) {
         Net net; net.host = Host; net.port = Port; std::wstring err;
         postLog(L"Connecting to " + w1252(Host) + L" ...");
-        if (!net.connect(err)) { postLog(L"ERROR: " + err); sel.clear(); failed = -1; }
+        if (serverGone || !connectPatient(net, err)) {
+            postLog(L"ERROR: download server not reachable (" + err + L"). Start again later.");
+            if (countLeft) { if (ok == 0 && skipped == 0 && failed == 0) failed = -1; else failed += (int) sel.size(); }
+            serverGone = true; sel.clear();
+        }
         size_t next = 0; std::vector<std::unique_ptr<Xfer>> act; int reconnects = 0; bool finishing = false;
         auto t0 = clk::now(); unsigned long long speedBytes = 0; auto speedT = clk::now(); double speed = 0; int finished = 0;
+        // whole connection nearly stopped (all transfers share it; seen 14.12.2026: four downloads at once dropped from MB/s to a trickle
+        // and never recovered): a new connection starts without RakNet's slowed-down state. Checked over 30 s windows.
+        unsigned long long winBytes = 0; auto winT = clk::now(); double peakRate = 0; int slowReconnects = 0;
         auto open = [&](Xfer &x) {
             BitStream q; q.Write((unsigned char) PX_FILE_OPEN); Net::wstr(q, x.it->file); net.send(q); x.last = clk::now(); x.haveTid = false;
         };
@@ -1222,7 +1247,7 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
                     if (!bad && x->it->blockCrc && off % 131072 == 0 && (n == 131072 || off + n == x->buf.size()))
                         bad = crc32(0, x->buf.data() + off, n) != x->it->blockCrc[off / 131072];
                     if (bad) { if (++x->bad < 200) request(*x); continue; }   // after 200 bad pieces: timeout path
-                    x->got += n; x->tries = 0; done += n; speedBytes += n;
+                    x->got += n; x->tries = 0; done += n; speedBytes += n; winBytes += n;
                     if (x->it->rawTarget.empty() && x->rewinds < 100) {
                         uint32_t from = firstBadChunk(*x);
                         if (from != UINT32_MAX) { postLog(w1252(x->it->name) + L": damaged block at " + std::to_wstring(from) + L", fetching just that part again"); done -= x->got - from; x->got = from; x->rewinds++; x->bad++; request(*x); continue; }
@@ -1246,22 +1271,40 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
                     }
                     finished++; act.erase(act.begin() + i);
                     for (auto &a : act) a->last = clk::now();     // installing took time, not the server
+                    winBytes = 0; winT = clk::now();
                 } else i++;
             }
             auto now = clk::now();
             for (size_t i = 0; i < act.size();) {
                 Xfer &x = *act[i];
                 if (now - x.last > std::chrono::seconds(x.haveTid ? 4 : 6)) {   // a lost reply (UDP) is asked again quickly; duplicates are ignored (offset check)
-                    if (++x.tries > 15) { /* about a minute without any data */ postLog(L"FAILED " + w1252(x.it->name) + L": download timed out"); failed++; finished++; act.erase(act.begin() + i); continue; }
-                    if (x.haveTid) request(x); else open(x);
+                    if (++x.tries > 15) { /* about a minute without any data */
+                        postLog(L"FAILED " + w1252(x.it->name) + L": download timed out"); failed++; finished++;
+                        timedOut.push_back({ x.it, x.top }); act.erase(act.begin() + i); continue;
+                    }
+                    // no data after 6 requests (about 24 s; a 128 KB piece needs that long only below ~5 KB/s): the server may have lost
+                    // this transfer - open the file again, same position. At most twice, a dead package still fails after about a minute.
+                    if (x.haveTid && x.tries % 6 == 0 && x.reopens < 2) { x.reopens++; postLog(w1252(x.it->name) + L": no data, opening it again"); open(x); }
+                    else if (x.haveTid) request(x); else open(x);
                 }
                 i++;
             }
-            if (lost) {
-                if (++reconnects > 20) { postLog(L"ERROR: connection lost too often, stopping."); break; }
-                postLog(L"Connection lost, reconnecting ...");
-                if (!net.connect(err)) { postLog(L"ERROR: " + err); break; }
-                for (auto &x : act) open(*x);      // continue where it stopped (new transfer, same offset)
+            bool slow = false;
+            if (now - winT > std::chrono::seconds(30)) {
+                double rate = winBytes / std::chrono::duration<double>(now - winT).count();
+                bool waiting = false; for (auto &x : act) if (x->haveTid && x->got < x->buf.size()) waiting = true;   // opened by the server, still data to come
+                // nearly nothing for 30 s although downloads wait: below 8 KB/s, or below 1/20 of the best rate of this connection
+                if (waiting && (rate < 8 * 1024 || (peakRate > 200 * 1024 && rate < peakRate / 20)) && slowReconnects < 5) slow = true;
+                if (rate > peakRate) peakRate = rate;
+                winBytes = 0; winT = now;
+            }
+            if (lost || slow) {
+                if (lost && ++reconnects > 20) { postLog(L"ERROR: connection lost too often, stopping."); break; }
+                if (slow) { slowReconnects++; postLog(L"Downloads nearly stopped, connecting again ..."); }
+                else postLog(L"Connection lost, reconnecting ...");
+                if (!connectPatient(net, err)) { postLog(L"ERROR: download server not reachable (" + err + L")."); serverGone = true; break; }
+                for (auto &x : act) { if (lost) x->tries = 0; open(*x); }   // continue where it stopped (new transfer, same offset); slow: keep counting, a dead package still fails
+                winBytes = 0; winT = clk::now(); peakRate = 0;
             }
             if (now - speedT > std::chrono::seconds(2)) { speed = speedBytes / std::chrono::duration<double>(now - speedT).count(); speedBytes = 0; speedT = now; }
             static auto lastUi = clk::now();
@@ -1273,9 +1316,25 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
             Sleep(1);
         }
         (void) t0;
+        // stopped early (server gone, connection lost too often): say what is missing instead of a silent "0 failed"
+        int left = (int) act.size() + (int) (sel.size() - next);
+        if (left > 0 && !stop && !Cancel) {
+            postLog(std::to_wstring(left) + L" package(s) not downloaded - start again later to continue (finished ones are kept).");
+            if (countLeft) failed += left;
+        }
     }
     };
-    if (!pre.empty()) fetch(pre);
+    // download a list; packages that timed out get one more go at the end (new connection)
+    auto fetchAll = [&](std::vector<std::pair<CatItem *, std::string>> &list, bool countLeft) {
+        timedOut.clear(); fetch(list, countLeft);
+        if (!timedOut.empty() && !stop && !Cancel && !serverGone && failed >= 0) {
+            std::vector<std::pair<CatItem *, std::string>> again; again.swap(timedOut);
+            failed -= (int) again.size();
+            postLog(L"Trying " + std::to_wstring(again.size()) + L" package(s) that timed out once more ...");
+            fetch(again, countLeft);
+        }
+    };
+    if (!pre.empty()) fetchAll(pre, false);
     for (int i = 0; i < 2; i++) if (steps[i] && !fileHasMd5(StepItems[i].rawTarget, StepItems[i].size, StepItems[i].md5)) {
         postLog(L"Update to " + w1252(STEPS[i].to) + L": package not complete - start again to continue."); steps[i] = false; if (!stop && !Cancel) failed++;
     }
@@ -1325,7 +1384,7 @@ static void runInstall(std::vector<std::pair<CatItem *, std::string>> sel, bool 
             for (auto &d : Installs) postLog(L"  Phoenix " + w1252(readVer(d)) + L": " + d);
             for (auto &d : OldInstalls) postLog(L"  Phoenix 3/4: " + d);
             if (failed >= 0) failed++;
-        } else fetch(sel);
+        } else fetchAll(sel, true);
     }
     wchar_t b[300];
     if (failed < 0) swprintf(b, 300, L"Nothing installed.");
@@ -1346,7 +1405,9 @@ static void progress(unsigned long long done, unsigned long long total, const st
 }
 // HTTPS GET into a file, with progress and cancel
 // needFree: free disk space required for the download (0: room for a Phoenix setup zip, unpacked and installed)
-static bool httpGet(const wchar_t *host, const wchar_t *path, const std::wstring &file, const std::wstring &label, std::wstring &err, unsigned long long needFree = 0) {
+// sha256 (optional): the download must have exactly this SHA-256, checked while it arrives
+static bool httpGet(const wchar_t *host, const wchar_t *path, const std::wstring &file, const std::wstring &label, std::wstring &err, unsigned long long needFree = 0,
+                    const char *sha256 = nullptr) {
     HINTERNET ses = WinHttpOpen(L"Phoenix RC Toolbox", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) {   // older than Windows 8.1 (no automatic proxy): WinHTTP there offers only TLS 1.0 unless asked; most sites need TLS 1.2
         ses = WinHttpOpen(L"Phoenix RC Toolbox", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -1372,15 +1433,26 @@ static bool httpGet(const wchar_t *host, const wchar_t *path, const std::wstring
         else if ((f = CreateFileW(longPath(file).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr)) == INVALID_HANDLE_VALUE) done(L"cannot write " + file);
         else {
             std::vector<char> buf(1 << 20); ok = true;
-            for (;;) {
+            BCRYPT_ALG_HANDLE alg = nullptr; BCRYPT_HASH_HANDLE hh = nullptr;
+            if (sha256 && (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0 || BCryptCreateHash(alg, &hh, nullptr, 0, nullptr, 0, 0) != 0)) {
+                ok = false; done(L"cannot check the download (SHA-256 not available)");
+            }
+            for (; ok;) {
                 if (Cancel) { ok = false; done(L"cancelled"); break; }
                 DWORD n = 0;
                 if (!WinHttpReadData(req, buf.data(), (DWORD) buf.size(), &n)) { ok = false; done(L"download interrupted"); break; }
                 if (n == 0) break;
                 DWORD w = 0; if (!WriteFile(f, buf.data(), n, &w, nullptr) || w != n) { ok = false; done(L"cannot write " + file); break; }
+                if (hh) BCryptHashData(hh, (PUCHAR) buf.data(), n, 0);
                 got += n; progress(got, total, label);
             }
             if (ok && total && got != total) { ok = false; done(L"download incomplete"); }
+            if (hh) {
+                unsigned char out[32] = {}; BCryptFinishHash(hh, out, 32, 0); BCryptDestroyHash(hh);
+                std::string hex; char t[3]; for (unsigned char c : out) { snprintf(t, 3, "%02x", c); hex += t; }
+                if (ok && hex != sha256) { ok = false; done(L"the download is damaged or not the expected file (SHA-256) - nothing was started"); }
+            }
+            if (alg) BCryptCloseAlgorithmProvider(alg, 0);
             CloseHandle(f);
         }
     }
@@ -1401,7 +1473,7 @@ static bool fetchSounds(std::wstring &err) {
     return true;
 }
 static bool httpDownload(const SetupZip &z, const std::wstring &file, std::wstring &err) {
-    return httpGet(z.host, z.path, file, std::wstring(L"Downloading Phoenix ") + z.ver, err);
+    return httpGet(z.host, z.path, file, std::wstring(L"Downloading Phoenix ") + z.ver, err, 0, z.sha256);
 }
 // minimal zip reader (stored/deflate, no zip64): extracts everything below dir, checks every CRC
 static bool unzipAll(const std::wstring &zip, const std::wstring &dir, std::wstring &err) {
@@ -1473,7 +1545,7 @@ static void installPhoenix(int which, bool runSetup = true) {
     postLog(std::wstring(L"Downloading Phoenix ") + z.ver + L" from https://" + z.host + z.path + L" ...");
     if (!httpDownload(z, zip, err)) postLog(L"Phoenix " + std::wstring(z.ver) + L" NOT installed: " + err);
     else {
-        postLog(L"Download complete. Unpacking (every file is checked) ...");
+        postLog(L"Download complete and checked (SHA-256). Unpacking (every file is checked) ...");
         if (!unzipAll(zip, SetupDir, err)) postLog(L"Phoenix " + std::wstring(z.ver) + L" NOT installed: " + err);
         else {
             DeleteFileW(longPath(zip).c_str());
