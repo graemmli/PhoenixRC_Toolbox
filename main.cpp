@@ -974,20 +974,7 @@ static void checkChildren(HTREEITEM h, bool on) {
 }
 
 // ================================================================ worker: catalog
-static void loadCatalog() {
-    Net net; net.host = Host; net.port = Port; std::wstring err;
-    postLog(L"Connecting to " + w1252(Host) + L" ...");
-    if (!net.connect(err)) { postLog(L"ERROR: " + err + L". Check your internet connection and try again later."); PostMessageW(hWnd, WM_CATALOG, 0, 0); return; }
-    postLog(L"Connected. Reading the download catalog ...");
-    std::vector<CatFolder *> todo{ &Root }; int folders = 0, files = 0;
-    while (!todo.empty()) {
-        CatFolder *f = todo.back(); todo.pop_back();
-        if (!net.folder(*f, err)) { postLog(L"ERROR: " + err); PostMessageW(hWnd, WM_CATALOG, 0, 0); return; }
-        folders++; files += (int) f->files.size();
-        for (auto it = f->kids.rbegin(); it != f->kids.rend(); ++it) todo.push_back(it->get());
-    }
-    net.close();
-    wchar_t b[200]; swprintf(b, 200, L"Catalog: %d packages in %d folders.", files, folders - 1); postLog(b);
+static void scanLocal() {   // the Phoenix installations on this PC - needs no server
     Installs = findInstalls(); SoundsMissing = 0;
     for (auto &d : Installs) {
         int m = missingSounds(d); SoundsMissing += m;
@@ -999,6 +986,24 @@ static void loadCatalog() {
     countLaunchers();
     OldInstalls = findInstalls(true);
     for (auto &d : OldInstalls) postLog(L"Phoenix 3/4 found: " + d + L"  - can be upgraded to 5.0.r");
+    if (Installs.empty() && OldInstalls.empty()) postLog(L"No Phoenix RC installation found on this PC.");
+}
+static void loadCatalog() {
+    scanLocal();   // first, so that a missing server is never taken for a missing Phoenix
+    Root.kids.clear(); Root.files.clear();
+    Net net; net.host = Host; net.port = Port; std::wstring err;
+    postLog(L"Connecting to the download server " + w1252(Host) + L" ...");
+    if (!net.connect(err)) { postLog(L"ERROR: download server not reachable (" + err + L"). Check your internet connection and try again later."); PostMessageW(hWnd, WM_CATALOG, 0, 0); return; }
+    postLog(L"Connected. Reading the download catalog ...");
+    std::vector<CatFolder *> todo{ &Root }; int folders = 0, files = 0;
+    while (!todo.empty()) {
+        CatFolder *f = todo.back(); todo.pop_back();
+        if (!net.folder(*f, err)) { postLog(L"ERROR: download server: " + err); PostMessageW(hWnd, WM_CATALOG, 0, 0); return; }
+        folders++; files += (int) f->files.size();
+        for (auto it = f->kids.rbegin(); it != f->kids.rend(); ++it) todo.push_back(it->get());
+    }
+    net.close();
+    wchar_t b[200]; swprintf(b, 200, L"Catalog: %d packages in %d folders.", files, folders - 1); postLog(b);
     PostMessageW(hWnd, WM_CATALOG, 1, 0);
 }
 
@@ -1692,6 +1697,8 @@ static bool patcherFits() {   // the BugfixPatcher is made for 5.5.l and 6.0.i
     for (auto &d : Installs) { std::string v = readVer(d); if (v == "5.5.l" || v == "6.0.i") return true; }
     return false;
 }
+static const wchar_t *SERVER_DOWN = L"Download server not reachable - Phoenix updates, models, schemes and sites are not available right now. "
+                                    L"Check your internet connection and start the Toolbox again later.";
 static void buildTree() {
     InCheck = true;
     SendMessageW(hTree, WM_SETREDRAW, FALSE, 0);
@@ -1709,13 +1716,17 @@ static void buildTree() {
     } else if (belowMin()) {
         for (auto &d : OldInstalls) addPlain(L"Phoenix 3/4 found: " + d);
         for (auto &d : Installs) { std::string v = readVer(d); addPlain(L"Phoenix " + (v.empty() ? std::wstring(L"?") : w1252(v)) + L" found: " + d); }
-        if (!OldInstalls.empty()) hAnyItem = addCheck(anyLabel(), true);
-        if (stepCount(0) || !OldInstalls.empty()) hStepItem[0] = addCheck(stepLabel(0), true);
-        if (stepCount(1) || hStepItem[0]) hStepItem[1] = addCheck(stepLabel(1), false);
+        if (!CatalogOk) addPlain(SERVER_DOWN);
+        else {
+            if (!OldInstalls.empty()) hAnyItem = addCheck(anyLabel(), true);
+            if (stepCount(0) || !OldInstalls.empty()) hStepItem[0] = addCheck(stepLabel(0), true);
+            if (stepCount(1) || hStepItem[0]) hStepItem[1] = addCheck(stepLabel(1), false);
+        }
         addPlain(L"Models, schemes, sites, engine sounds and the launcher are offered as soon as Phoenix is at least 5.5.l.");
     } else {
         for (auto &d : Installs) addPlain(L"Phoenix " + w1252(readVer(d)) + L" found: " + d);
-        if (stepCount(1)) hStepItem[1] = addCheck(stepLabel(1), false);
+        if (!CatalogOk) addPlain(SERVER_DOWN);
+        if (CatalogOk && stepCount(1)) hStepItem[1] = addCheck(stepLabel(1), false);
         if (CatalogOk) for (auto &t : Root.kids) addTree(*t, TVI_ROOT, t->name);
         hSoundsItem = addCheck(soundsLabel(), false);
         hLauncherItem = addCheck(launcherLabel(), false);
@@ -1827,8 +1838,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         buildTree();
         if (Installs.empty() && OldInstalls.empty()) addLog(L"No Phoenix RC installation found. Install Phoenix first (button \"Download Phoenix RC\"), then come back here.");
         else if (belowMin()) addLog(L"Phoenix is older than 5.5.l: first update it (ticked above). The downloads are offered after that.");
-        if (CatalogOk) addLog(L"Ready."); else SetWindowTextW(hStatus, L"No catalog - close the program and try again later.");
+        if (CatalogOk) addLog(L"Ready."); else SetWindowTextW(hStatus, L"Download server not reachable - try again later.");
         updateInfo();
+        if (!CatalogOk && MessageBoxW(h, L"The Phoenix download server is not reachable.\n\nPhoenix updates, models, schemes and sites cannot be "
+                                         L"downloaded right now. Check your internet connection and try again.\n\n"
+                                         L"Retry: connect again.   Cancel: continue without the download server.",
+                                      L"Phoenix RC Toolbox", MB_RETRYCANCEL | MB_ICONWARNING) == IDRETRY) {
+            Busy = true; addLog(L"Connecting again ..."); std::thread(loadCatalog).detach(); return 0;
+        }
         if (hStepItem[1] && !belowMin()) PostMessageW(h, WM_ASK60, 0, 0);   // Phoenix 5.5.l: offer 6.0.i right at the start
         return 0;
     case WM_ASK60: {
